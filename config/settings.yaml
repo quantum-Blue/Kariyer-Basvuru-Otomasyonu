@@ -82,10 +82,47 @@ scraper:
     - "360teknoloji.com"
     - "unirehberi.com"
     - "turcademy.com"
+    - "ensun.io"
+    - "compatlas.com.tr"
+    - "yandex.com.tr"
+    - "teknoparkistanbul.com.tr"
+    - "bilisimvadisi.com.tr"
+    - "cubeincubation.com"
+    - "cimrobotu.com"
+    - "cimrobotu.com.tr"
+    - "temirobot.com.tr"
+    - "solustiq.com"
+    - "istanbulreklamajans.com"
+    - "otomotivsanayi.com"
+    - "wellfound.com"
+    - "remotive.com"
+    - "euremotejobs.com"
+    - "findremote.jobs"
+    - "remotery.co"
+    - "remotifyeurope.com"
+    - "emearecruitment.com"
+    - "careersinrobotics.com"
+    - "embedded.jobs"
+    - "theconstruct.ai"
+    - "mobile-robots.com"
+    - "sectorpunk.com"
+    - "automateamerica.com"
+    - "kitalent.com"
+    - "upwork.com"
+    - "fiverr.com"
+    - "toptal.com"
+    - "europa.eu"
+    - "terabox.com"
+    - "towardsdatascience.com"
+    - "frontiersin.org"
+    - "dl.acm.org"
+    - "manning.com"
+    - "dnb.com"
   blacklisted_title_patterns:
     - "top 10"
     - "top 20"
     - "top 50"
+    - "top 100"
     - "best robotics companies"
     - "best companies"
     - "b2b şirketleri"
@@ -98,6 +135,10 @@ scraper:
     - "firmalar (şirketler) listesi"
     - "taban puanları"
     - "yayın portalı"
+    - "yapay zeka şirketleri"
+    - "en iyi yapay zeka"
+    - "remote jobs"
+    - "freelance jobs"
   blacklisted_email_prefixes:
     - "support"
     - "help"
@@ -173,7 +214,7 @@ generator:
 
 mailer:
   daily_limit: 10
-  cooldown_days: 30
+  cooldown_days: 60
   min_delay_sec: 15.0
   max_delay_sec: 45.0
 

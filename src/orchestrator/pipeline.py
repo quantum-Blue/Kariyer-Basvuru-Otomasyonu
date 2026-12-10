@@ -26,16 +26,26 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Any
 
-from src.config.settings import AppSettings, load_settings
+from src.config.settings import AppSettings, EnvConfig, load_settings
 from src.database.db_manager import ApplicationStatus, DatabaseManager
 from src.filter.ats_detector import ATSDetector
 from src.filter.decision_tree import DecisionTreeEngine, RoutingAction
+from src.filter.relevance_filter import (
+    evaluate_company_relevance,
+    score_candidate_snippet_priority,
+)
 from src.generator.llm_client import GeminiLLMClient
 from src.generator.prompt_builder import PromptBuilder
 from src.generator.template_manager import CandidateLinks
+from src.mailer.bounce_checker import sync_gmail_bounces
 from src.mailer.email_sender import EmailSender, SendOutcome, SMTPConfig
+from src.mailer.email_verifier import (
+    EmailDeliverabilityVerifier,
+    select_first_deliverable_email,
+)
 from src.rag.vector_store import VectorStoreManager
 from src.scraper.domain_filter import DomainFilter
 from src.scraper.email_extractor import EmailExtractor
@@ -55,6 +65,89 @@ DEFAULT_PIPELINE_KEYWORDS: tuple[str, ...] = (
     "Bilgisayarlı Görü",
 )
 
+# Günlük tam otonom modda (keywords=None) rotasyonla taranacak zengin İstanbul & Marmara
+# (Kocaeli, Gebze, Bilişim Vadisi, Teknopark İstanbul, İTÜ ARI, Bursa, Sakarya, Tekirdağ) havuzu:
+ISTANBUL_MARMARA_DISCOVERY_PROFILES: tuple[tuple[str, str], ...] = (
+    ("otonom mobil robot AMR AGV üreticisi", "İstanbul Kocaeli"),
+    ("insansız hava aracı otonom yazılım şirketi", "İstanbul"),
+    ("ROS 2 otonom robotik yazılım firması", "İstanbul Teknopark"),
+    ("SLAM LiDAR navigasyon robotik Ar-Ge", "İstanbul Gebze"),
+    ("yapay zeka görüntü işleme savunma yazılım şirketi", "İstanbul"),
+    ("gömülü sistemler robotik yazılım Ar-Ge firması", "İstanbul Gebze"),
+    ("endüstriyel robot otomasyon görüntü işleme şirketi", "Bursa Kocaeli"),
+    ("otonom araç sürüş algoritmaları teknoloji şirketi", "İstanbul Bilişim Vadisi"),
+    ("insansız kara deniz su altı aracı Ar-Ge şirketi", "İstanbul Kocaeli"),
+    ("mekatronik robotik sistem entegrasyonu firması", "İstanbul Sakarya"),
+    ("bilgisayarlı görü derin öğrenme mühendislik firması", "İstanbul Teknopark"),
+    ("robotik kol endüstriyel otomasyon şirketi", "Tekirdağ İstanbul Bursa"),
+)
+
+# Türkiye'den / EMEA bölgesinden uzaktan (Remote) çalışmaya açık yabancı robotik/otonom şirket havuzu:
+FOREIGN_REMOTE_DISCOVERY_PROFILES: tuple[tuple[str, str], ...] = (
+    ("robotics software platform ROS 2 company", "Europe remote"),
+    ("autonomous mobile robot company LiDAR SLAM", "Europe remote"),
+    ("computer vision robotics autonomous startup", "EMEA remote"),
+    ("site:jobs.ashbyhq.com robotics autonomous", "remote"),
+    ("autonomous drone UAV robotics software company", "Europe remote"),
+)
+
+
+def build_rotating_discovery_queries(
+    location: str = "İstanbul",
+    intent: str = "kariyer",
+    include_remote_global: bool = True,
+    excluded_domains: Sequence[str] | None = None,
+    day_seed: int | None = None,
+    max_local_queries: int = 7,
+    max_remote_queries: int = 3,
+) -> list[str]:
+    """Günlük otonom çalışmalarda her gün aynı 10 şirkete takılmamak için İstanbul/Marmara
+    odaklı ve yabancı Remote (EMEA/Avrupa) odaklı geniş bir sorgu planı üretir.
+
+    Güne göre (`day_seed`) başlangıç sırası kaydırılır; böylece 60 günlük cooldown süresi
+    boyunca her gün yeni şirketler keşfedilerek günlük 10 başvuru hedefine ulaşılır.
+    """
+    seed = day_seed if day_seed is not None else date.today().toordinal()
+    queries: list[str] = []
+
+    # 1. İstanbul & Marmara yakın çevre havuzundan günlük rotasyonlu seçim
+    local_pool = list(ISTANBUL_MARMARA_DISCOVERY_PROFILES)
+    offset = seed % len(local_pool)
+    rotated_local = local_pool[offset:] + local_pool[:offset]
+
+    custom_loc = (location or "").strip()
+    is_custom_non_default_city = bool(
+        custom_loc and custom_loc.lower() not in ("istanbul", "i̇stanbul", "türkiye", "turkiye")
+    )
+
+    for kw, default_loc in rotated_local[:max_local_queries]:
+        target_loc = custom_loc if is_custom_non_default_city else default_loc
+        queries.extend(
+            build_dork_queries(
+                keywords=[kw],
+                location=target_loc,
+                intent=intent,
+                excluded_domains=excluded_domains,
+            )
+        )
+
+    # 2. Yabancı şirketlerin Türkiye / EMEA Remote robotik fırsatları
+    if include_remote_global:
+        remote_pool = list(FOREIGN_REMOTE_DISCOVERY_PROFILES)
+        r_offset = seed % len(remote_pool)
+        rotated_remote = remote_pool[r_offset:] + remote_pool[:r_offset]
+        for r_kw, r_loc in rotated_remote[:max_remote_queries]:
+            queries.extend(
+                build_dork_queries(
+                    keywords=[r_kw],
+                    location=r_loc,
+                    intent="",
+                    excluded_domains=excluded_domains,
+                )
+            )
+
+    return queries
+
 
 @dataclass(frozen=True)
 class CompanyProcessReport:
@@ -66,9 +159,10 @@ class CompanyProcessReport:
     routing_action: str = ""
     target_email: str = ""
     ats_url: str = ""
-    status: str = ""          # 'SENT', 'DRY_RUN', 'MANUAL_ATS', 'COOLDOWN_SKIPPED', 'SKIP_NO_EMAIL', 'FAILED', 'ISOLATED_ERROR'
+    status: str = ""          # 'SENT', 'DRY_RUN', 'MANUAL_ATS', 'COOLDOWN_SKIPPED', 'SKIP_NO_EMAIL', 'SKIP_INVALID_MX', 'SKIP_IRRELEVANT', 'FAILED', 'ISOLATED_ERROR'
     used_fallback_template: bool = False
     detail: str = ""
+    region_tier: str = ""
 
 
 @dataclass
@@ -85,6 +179,9 @@ class PipelineRunSummary:
     manual_ats_count: int = 0
     cooldown_skipped_count: int = 0
     skipped_no_email_count: int = 0
+    skipped_invalid_mx_count: int = 0
+    skipped_irrelevant_count: int = 0
+    bounces_synced_count: int = 0
     failed_send_count: int = 0
     isolated_errors: int = 0
     quota_reached: bool = False
@@ -107,6 +204,11 @@ class AutonomousPipeline:
         llm_client: GeminiLLMClient,
         email_sender: EmailSender,
         excluded_dork_domains: Sequence[str] | None = None,
+        email_verifier: EmailDeliverabilityVerifier | None = None,
+        env_config: EnvConfig | None = None,
+        enable_relevance_filter: bool = True,
+        prioritize_by_region: bool = False,
+        include_remote_global: bool = False,
     ) -> None:
         self.db_manager = db_manager
         self.search_client = search_client
@@ -117,6 +219,11 @@ class AutonomousPipeline:
         self.llm_client = llm_client
         self.email_sender = email_sender
         self.excluded_dork_domains = excluded_dork_domains
+        self.email_verifier = email_verifier
+        self.env_config = env_config
+        self.enable_relevance_filter = bool(enable_relevance_filter)
+        self.prioritize_by_region = bool(prioritize_by_region)
+        self.include_remote_global = bool(include_remote_global)
 
     @classmethod
     def from_settings(
@@ -150,6 +257,8 @@ class AutonomousPipeline:
             rate_limiter=rate_limiter,
             target_subpages=settings.scraper.target_subpages,
             user_agent=settings.scraper.user_agent,
+            fast_fail_on_network_error=True,
+            discover_internal_links=True,
         )
         ats_detector = ATSDetector(ats_domains=settings.filter.ats_domains)
         email_extractor = EmailExtractor(
@@ -209,6 +318,7 @@ class AutonomousPipeline:
             min_word_count=settings.generator.min_word_count,
             max_word_count=settings.generator.max_word_count,
         )
+        email_verifier = EmailDeliverabilityVerifier(timeout_sec=5.0)
         email_sender = EmailSender(
             smtp_config=SMTPConfig.from_env_config(settings.env),
             db_manager=db_manager,
@@ -216,10 +326,11 @@ class AutonomousPipeline:
             daily_limit=settings.mailer.daily_limit,
             min_delay_sec=settings.mailer.min_delay_sec,
             max_delay_sec=settings.mailer.max_delay_sec,
+            email_verifier=email_verifier,
         )
 
         # Dork sorgusunda arama motorunun URL/token limitini aşmamak için en kritik
-        # 8 rehber sitesi kullanılır; geri kalan 60+ domain DomainFilter katmanında elenir.
+        # 8 rehber sitesi kullanılır; geri kalan 80+ domain DomainFilter katmanında elenir.
         dork_exclusions = list(DEFAULT_DORK_EXCLUDED_DOMAINS)
 
         return cls(
@@ -232,45 +343,25 @@ class AutonomousPipeline:
             llm_client=llm_client,
             email_sender=email_sender,
             excluded_dork_domains=dork_exclusions,
+            email_verifier=email_verifier,
+            env_config=settings.env,
+            enable_relevance_filter=True,
+            prioritize_by_region=True,
+            include_remote_global=True,
         )
 
-    async def run_async(
+    async def _process_candidates_loop(
         self,
-        keywords: Sequence[str] | None = None,
-        location: str = "Türkiye",
-        intent: str = "kariyer",
-        max_applications: int | None = None,
-        browser_context: Any | None = None,
-    ) -> PipelineRunSummary:
-        """Uçtan uca asenkron keşif, analiz, üretim ve gönderim hattını çalıştırır."""
-        summary = PipelineRunSummary(dry_run=self.email_sender.dry_run)
-        kw_list = list(keywords) if keywords else list(DEFAULT_PIPELINE_KEYWORDS)
-
-        # 1. Dork Arama Sorgularını Üret
-        dork_queries = build_dork_queries(
-            keywords=kw_list,
-            location=location,
-            intent=intent,
-            excluded_domains=self.excluded_dork_domains,
-        )
-        summary.queries_executed = dork_queries
-
-        # 2. Arama Motorunda Çalıştır ve Anti-Aggregator Filtresinden Geçir
-        raw_results = self.search_client.search_batch(dork_queries)
-        summary.total_search_results = len(raw_results)
-
-        valid_candidates = self.domain_filter.filter_results(
-            raw_results,
-            deduplicate_domains=True,
-        )
-        summary.valid_company_candidates = len(valid_candidates)
-        summary.filtered_aggregator_count = max(
-            0, summary.total_search_results - summary.valid_company_candidates
-        )
-
+        valid_candidates: Sequence[Any],
+        summary: PipelineRunSummary,
+        max_applications: int | None,
+        active_browser_context: Any | None,
+    ) -> None:
+        """Şirket adaylarını hata izolasyonu, kazıma öncesi cooldown, sektörel uygunluk
+        ve DNS MX doğrulaması ile işleyen iç döngü.
+        """
         processed_applications = 0
 
-        # 3. Her Şirketi Hata İzolasyonlu (Fault-Isolated) Döngüde İşle
         for candidate in valid_candidates:
             # Kullanıcı oturum limiti (--limit) dolduysa erken çık
             if max_applications is not None and max_applications > 0:
@@ -282,12 +373,66 @@ class AutonomousPipeline:
                     break
 
             try:
-                # 3.1. Sayfayı Çek (Playwright / Mock Fetcher)
+                # 3.0. KAZIMA ÖNCESİ 60 GÜN DOMAIN COOLDOWN ÖN KONTROLÜ (10x Hız Optimizasyonu!)
+                #      Daha önce son 60 gün içinde gerçek mail gönderilmiş bir şirketin sitesini
+                #      Playwright ile boşu boşuna 35 saniye kazımadan anında atla!
+                pre_cooldown = self.db_manager.check_cooldown(company_url=candidate.url)
+                if pre_cooldown.in_cooldown:
+                    comp_label = candidate.title or candidate.url
+                    self.db_manager.record_application(
+                        company_name=comp_label,
+                        company_url=candidate.url,
+                        target_email=pre_cooldown.matched_email or "",
+                        status=ApplicationStatus.SKIPPED,
+                        language="TR",
+                        error_message=pre_cooldown.reason,
+                    )
+                    summary.cooldown_skipped_count += 1
+                    summary.company_reports.append(
+                        CompanyProcessReport(
+                            company_name=comp_label,
+                            company_url=candidate.url,
+                            target_email=pre_cooldown.matched_email,
+                            status="COOLDOWN_SKIPPED",
+                            detail=pre_cooldown.reason,
+                        )
+                    )
+                    logger.info(
+                        "Kazıma öncesi cooldown filtresiyle atlandı (Playwright tasarrufu): %s",
+                        candidate.url,
+                    )
+                    continue
+
+                # 3.1. Sayfayı Çek (Paylaşımlı Playwright / Mock Fetcher)
                 scrape_result = await self.page_fetcher.fetch_company_site(
                     candidate.url,
-                    browser_context=browser_context,
+                    browser_context=active_browser_context,
                 )
                 comp_name = scrape_result.company_name or candidate.title or candidate.url
+
+                # 3.1.5. Sektörel Uygunluk, Perakende/E-Ticaret Koruması ve Coğrafi Bölge Analizi
+                region_label = ""
+                if self.enable_relevance_filter:
+                    relevance = evaluate_company_relevance(
+                        company_name=comp_name,
+                        company_url=scrape_result.base_url,
+                        combined_text=scrape_result.combined_text,
+                        language=scrape_result.language,
+                    )
+                    region_label = relevance.region_tier.value
+                    if not relevance.is_relevant:
+                        summary.skipped_irrelevant_count += 1
+                        summary.company_reports.append(
+                            CompanyProcessReport(
+                                company_name=comp_name,
+                                company_url=scrape_result.base_url,
+                                language=scrape_result.language,
+                                status="SKIP_IRRELEVANT",
+                                detail=relevance.reason,
+                                region_tier=region_label,
+                            )
+                        )
+                        continue
 
                 # 3.2. Yönlendirme Karar Ağacı (ATS Override / High Priority / Low Priority / Skip)
                 decision = self.decision_engine.evaluate_scrape_result(scrape_result)
@@ -311,6 +456,7 @@ class AutonomousPipeline:
                             ats_url=decision.ats_url or "",
                             status="MANUAL_ATS",
                             detail=decision.reason,
+                            region_tier=region_label,
                         )
                     )
                     continue
@@ -326,20 +472,77 @@ class AutonomousPipeline:
                             routing_action=decision.action.value,
                             status="SKIP_NO_EMAIL",
                             detail=decision.reason,
+                            region_tier=region_label,
                         )
                     )
                     continue
 
-                # Durum C: LLM Çağrısı Öncesi 30 Gün Cooldown Ön Kontrolü (API Kotası Tasarrufu!)
+                # Durum B.5: BOUNCE VE ÜCRETSİZ DNS MX TESLİM EDİLEBİLİRLİK DENETİMİ
+                #            (Sayfada birden fazla aday mail varsa ilk çalışan MX'li adresi seç!)
+                non_bounced_candidates = [
+                    c for c in decision.candidate_emails if not self.db_manager.is_bounced(c.email)
+                ]
+                selected_email = ""
+                mx_rejection_reason = ""
+
+                if not non_bounced_candidates:
+                    mx_rejection_reason = (
+                        f"Bulunan e-posta adresi daha önce geri döndüğü (BOUNCED) için atlandı: "
+                        f"{decision.target_email}"
+                    )
+                elif self.email_verifier is not None:
+                    deliverable_cand, checked_results = select_first_deliverable_email(
+                        non_bounced_candidates,
+                        self.email_verifier,
+                    )
+                    if deliverable_cand is not None:
+                        selected_email = deliverable_cand.email
+                    else:
+                        first_fail = checked_results[0] if checked_results else None
+                        mx_rejection_reason = (
+                            first_fail.reason
+                            if first_fail is not None
+                            else "Geçerli DNS MX kaydı doğrulanamadı."
+                        )
+                        # Kalıcı DNS MX hatası (ağ arızası değilse) bounce tablosuna işlenir
+                        for chk in checked_results:
+                            if not chk.is_deliverable and not chk.skipped_network_error and chk.email:
+                                self.db_manager.record_bounce(email=chk.email, reason=chk.reason)
+                else:
+                    selected_email = non_bounced_candidates[0].email
+
+                if not selected_email:
+                    summary.skipped_invalid_mx_count += 1
+                    summary.company_reports.append(
+                        CompanyProcessReport(
+                            company_name=comp_name,
+                            company_url=scrape_result.base_url,
+                            language=scrape_result.language,
+                            routing_action=decision.action.value,
+                            target_email=decision.target_email,
+                            status="SKIP_INVALID_MX",
+                            detail=mx_rejection_reason,
+                            region_tier=region_label,
+                        )
+                    )
+                    logger.warning(
+                        "E-posta teslim edilebilirlik/MX kontrolünden geçemedi (%s -> %s): %s",
+                        comp_name,
+                        decision.target_email,
+                        mx_rejection_reason,
+                    )
+                    continue
+
+                # Durum C: LLM Çağrısı Öncesi 60 Gün Cooldown Kontrolü (E-posta domain'i farklıysa da yakalar!)
                 cooldown_check = self.db_manager.check_cooldown(
-                    target_email=decision.target_email,
+                    target_email=selected_email,
                     company_url=scrape_result.base_url,
                 )
                 if cooldown_check.in_cooldown:
                     self.db_manager.record_application(
                         company_name=comp_name,
                         company_url=scrape_result.base_url,
-                        target_email=decision.target_email,
+                        target_email=selected_email,
                         status=ApplicationStatus.SKIPPED,
                         language=scrape_result.language,
                         error_message=cooldown_check.reason,
@@ -351,9 +554,10 @@ class AutonomousPipeline:
                             company_url=scrape_result.base_url,
                             language=scrape_result.language,
                             routing_action=decision.action.value,
-                            target_email=decision.target_email,
+                            target_email=selected_email,
                             status="COOLDOWN_SKIPPED",
                             detail=cooldown_check.reason,
+                            region_tier=region_label,
                         )
                     )
                     continue
@@ -373,7 +577,7 @@ class AutonomousPipeline:
                 send_res = self.email_sender.send_application_email(
                     company_name=comp_name,
                     company_url=scrape_result.base_url,
-                    recipient_email=decision.target_email,
+                    recipient_email=selected_email,
                     subject=generated_email.subject,
                     body=generated_email.body,
                     language=generated_email.language,
@@ -395,9 +599,10 @@ class AutonomousPipeline:
                             company_url=scrape_result.base_url,
                             language=scrape_result.language,
                             routing_action=decision.action.value,
-                            target_email=decision.target_email,
+                            target_email=selected_email,
                             status="QUOTA_EXCEEDED",
                             detail=send_res.error_message,
+                            region_tier=region_label,
                         )
                     )
                     logger.warning("Günlük gönderim kotasına ulaşıldı, pipeline durduruluyor.")
@@ -405,16 +610,25 @@ class AutonomousPipeline:
                 else:
                     summary.failed_send_count += 1
 
+                detail_note = (
+                    send_res.error_message
+                    or (
+                        f"İlk aday MX kontrolünden geçemediği için doğrulanmış yedek adres ({selected_email}) seçildi."
+                        if selected_email != decision.target_email
+                        else decision.reason
+                    )
+                )
                 summary.company_reports.append(
                     CompanyProcessReport(
                         company_name=comp_name,
                         company_url=scrape_result.base_url,
                         language=generated_email.language,
                         routing_action=decision.action.value,
-                        target_email=decision.target_email,
+                        target_email=selected_email,
                         status=send_res.outcome.value,
                         used_fallback_template=generated_email.used_fallback,
-                        detail=send_res.error_message or decision.reason,
+                        detail=detail_note,
+                        region_tier=region_label,
                     )
                 )
 
@@ -433,15 +647,124 @@ class AutonomousPipeline:
                     )
                 )
 
+    async def run_async(
+        self,
+        keywords: Sequence[str] | None = None,
+        location: str = "İstanbul",
+        intent: str = "kariyer",
+        max_applications: int | None = None,
+        browser_context: Any | None = None,
+        include_remote_global: bool | None = None,
+    ) -> PipelineRunSummary:
+        """Uçtan uca asenkron keşif, analiz, üretim ve gönderim hattını çalıştırır."""
+        summary = PipelineRunSummary(dry_run=self.email_sender.dry_run)
+
+        # 0. Canlı moddaysak gelen kutusundaki yeni mailer-daemon bounce bildirimlerini
+        #    salt-okunur (readonly=True) olarak veritabanına işle
+        if not self.email_sender.dry_run and self.env_config is not None:
+            try:
+                bounce_sync = sync_gmail_bounces(self.env_config, self.db_manager)
+                summary.bounces_synced_count = bounce_sync.newly_recorded_count
+            except Exception as exc:
+                logger.debug("Başlangıç IMAP bounce senkronizasyonu atlandı: %s", exc)
+
+        # 1. Dork Arama Sorgularını Üret
+        effective_remote = (
+            include_remote_global
+            if include_remote_global is not None
+            else self.include_remote_global
+        )
+        if keywords:
+            dork_queries = build_dork_queries(
+                keywords=list(keywords),
+                location=location,
+                intent=intent,
+                excluded_domains=self.excluded_dork_domains,
+            )
+        elif self.prioritize_by_region:
+            dork_queries = build_rotating_discovery_queries(
+                location=location,
+                intent=intent,
+                include_remote_global=effective_remote,
+                excluded_domains=self.excluded_dork_domains,
+            )
+        else:
+            dork_queries = build_dork_queries(
+                keywords=list(DEFAULT_PIPELINE_KEYWORDS),
+                location=location,
+                intent=intent,
+                excluded_domains=self.excluded_dork_domains,
+            )
+        summary.queries_executed = dork_queries
+
+        # 2. Arama Motorunda Çalıştır ve Anti-Aggregator Filtresinden Geçir
+        raw_results = self.search_client.search_batch(dork_queries)
+        summary.total_search_results = len(raw_results)
+
+        valid_candidates = self.domain_filter.filter_results(
+            raw_results,
+            deduplicate_domains=True,
+        )
+
+        # İstanbul/Marmara ve Remote adaylarını en üste taşı (üretim modunda)
+        if self.prioritize_by_region and valid_candidates:
+            valid_candidates = sorted(
+                valid_candidates,
+                key=lambda item: score_candidate_snippet_priority(
+                    item.title, item.url, item.snippet, item.query
+                ),
+                reverse=True,
+            )
+
+        summary.valid_company_candidates = len(valid_candidates)
+        summary.filtered_aggregator_count = max(
+            0, summary.total_search_results - summary.valid_company_candidates
+        )
+
+        # 3. Tekil Paylaşımlı Playwright Tarayıcı Oturumu (Hız & RAM Optimizasyonu + Zombie Koruması)
+        if (
+            browser_context is None
+            and valid_candidates
+            and isinstance(self.page_fetcher, PlaywrightPageFetcher)
+        ):
+            from playwright.async_api import async_playwright
+
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(headless=True)
+                shared_ctx = await browser.new_context(
+                    user_agent=self.page_fetcher.user_agent,
+                    ignore_https_errors=False,
+                )
+                try:
+                    await self._process_candidates_loop(
+                        valid_candidates=valid_candidates,
+                        summary=summary,
+                        max_applications=max_applications,
+                        active_browser_context=shared_ctx,
+                    )
+                finally:
+                    try:
+                        await shared_ctx.close()
+                    finally:
+                        await browser.close()
+        else:
+            await self._process_candidates_loop(
+                valid_candidates=valid_candidates,
+                summary=summary,
+                max_applications=max_applications,
+                active_browser_context=browser_context,
+            )
+
         return summary
 
     def run(
         self,
         keywords: Sequence[str] | None = None,
-        location: str = "Türkiye",
+        location: str = "İstanbul",
         intent: str = "kariyer",
         max_applications: int | None = None,
         browser_context: Any | None = None,
+        include_remote_global: bool | None = None,
     ) -> PipelineRunSummary:
         """Senkron çağrılar (CLI ve Scheduler) için `run_async` sarmalayıcısı."""
         return asyncio.run(
@@ -451,16 +774,18 @@ class AutonomousPipeline:
                 intent=intent,
                 max_applications=max_applications,
                 browser_context=browser_context,
+                include_remote_global=include_remote_global,
             )
         )
 
 
 def run_pipeline(
     keywords: Sequence[str] | None = None,
-    location: str = "Türkiye",
+    location: str = "İstanbul",
     intent: str = "kariyer",
     max_applications: int | None = None,
     dry_run: bool | None = None,
+    include_remote_global: bool | None = None,
     settings: AppSettings | None = None,
     vector_store: VectorStoreManager | None = None,
     db_manager: DatabaseManager | None = None,
@@ -509,5 +834,6 @@ def run_pipeline(
         location=location,
         intent=intent,
         max_applications=max_applications,
+        include_remote_global=include_remote_global,
     )
 

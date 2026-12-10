@@ -65,6 +65,34 @@ _RELEVANCE_CHECK_TOKENS: tuple[str, ...] = (
 )
 
 
+# Yabancı/Remote sorgularını ayırt etmek için kullanılan belirteçler
+_REMOTE_QUERY_MARKERS: tuple[str, ...] = (
+    "remote",
+    "emea",
+    "europe",
+    "global",
+    "international",
+)
+
+# Bölgesel Türkçe şehir / teknopark belirteçleri
+_TURKISH_REGIONAL_MARKERS: tuple[str, ...] = (
+    "istanbul",
+    "i̇stanbul",
+    "kocaeli",
+    "gebze",
+    "bilişim vadisi",
+    "teknopark",
+    "bursa",
+    "sakarya",
+    "tekirdağ",
+    "yalova",
+    "marmara",
+    "ankara",
+    "izmir",
+    "türkiye",
+)
+
+
 @dataclass(frozen=True)
 class SearchResultItem:
     """Arama motorundan dönen tek bir web sayfası adayını temsil eden veri modeli."""
@@ -75,8 +103,19 @@ class SearchResultItem:
     query: str = ""   # Bu sonucu bulmak için kullanılan Dork sorgusu
 
 
+def _is_remote_global_query(query: str) -> bool:
+    """Sorgunun yabancı şirketlerin Remote / EMEA / Avrupa fırsatlarını hedefleyip hedeflemediğini kontrol eder."""
+    lowered = (query or "").lower()
+    return any(tok in lowered for tok in _REMOTE_QUERY_MARKERS)
+
+
 def _adapt_dork_for_ddg_live(query: str) -> str:
-    """Üretilen Dork sorgusunu canlı arama motoru için optimize eder."""
+    """Üretilen Dork sorgusunu canlı arama motoru için optimize eder.
+
+    - Konum/bölge (İstanbul, Kocaeli, Gebze, Bursa, Teknopark vb.) ve Remote/EMEA niyetini KORUR.
+    - Kısa teknik kısaltmalarda ('ROS 2', 'SLAM') alakasız oyun/radyo sitelerini engellemek için
+      sektör bağlamını ekler.
+    """
     # 1. '-site:...' operatörlerini ve çift tırnakları temizle
     without_sites = re.sub(r"-site:\S+", "", query, flags=re.IGNORECASE)
     cleaned = without_sites.replace('"', " ")
@@ -87,39 +126,72 @@ def _adapt_dork_for_ddg_live(query: str) -> str:
         return query.strip()
 
     lowered = cleaned.lower()
-    # 'ROS 2' aramalarında İngilizce dokümantasyon (ros.org) ve oyun (Rules of Survival)
-    # siteleri yerine Türkiye'deki otonom mobil robot (AMR) / ROS şirketlerini hedefle
-    if "ros 2" in lowered or "ros2" in lowered or lowered.startswith("ros "):
-        return "ROS 2 otonom mobil robot teknoloji şirketi Türkiye"
 
-    # 'SLAM' aramalarında yabancı radyo/giyim markaları (slam.nl, slam.com) yerine
-    # Türkiye'deki otonom robotik ve SLAM teknoloji şirketlerini hedefle
-    if "slam" in lowered:
-        return "SLAM otonom robotik teknoloji şirketi Türkiye"
+    # Yabancı / Remote (EMEA / Avrupa / Türkiye Remote) sorguları İngilizce olarak korunur
+    if _is_remote_global_query(lowered):
+        if not any(term in lowered for term in ("robotics", "autonomous", "slam", "ros", "vision", "drone", "embedded")):
+            cleaned = f"{cleaned} robotics autonomous company"
+        return cleaned
+
+    # Sorguda şehir/bölge varsa onu koru; yoksa İstanbul öncelikli Türkiye bağlamı ekle
+    has_region = any(reg in lowered for reg in _TURKISH_REGIONAL_MARKERS)
+    region_suffix = "" if has_region else " İstanbul Türkiye"
+
+    # 'ROS 2' tek başına arandığında ros.org / oyun sitelerini önlemek için AMR/robotik bağlamı ekle
+    if ("ros 2" in lowered or "ros2" in lowered or lowered.startswith("ros ")) and not any(
+        term in lowered for term in ("robot", "otonom", "amr", "agv", "otomasyon", "savunma")
+    ):
+        return f"{cleaned} otonom mobil robot teknoloji şirketi{region_suffix}".strip()
+
+    # 'SLAM' tek başına arandığında yabancı radyo/giyim markalarını önle
+    if "slam" in lowered and not any(
+        term in lowered for term in ("robot", "otonom", "lidar", "amr", "iha")
+    ):
+        return f"{cleaned} otonom robotik teknoloji şirketi{region_suffix}".strip()
 
     if not any(term in lowered for term in _SECTOR_ANCHOR_TERMS):
-        cleaned = f"{cleaned} otonom robotik teknoloji şirketi Türkiye"
+        cleaned = f"{cleaned} otonom robotik teknoloji şirketi{region_suffix}".strip()
+    elif region_suffix:
+        cleaned = f"{cleaned}{region_suffix}".strip()
 
     return cleaned
 
 
-def _is_relevant_robotics_serp(items: Sequence[dict[str, Any]]) -> bool:
-    """Dönen arama sonuçlarının gerçek Türkçe robotik/otonom sistem sonuçları olup olmadığını
-    (anti-bot SERP zehirlemesi veya yabancı/alakasız SLAM/ROS siteleri olmadığını) doğrular.
-    """
+def _is_relevant_robotics_serp(items: Sequence[dict[str, Any]], is_global_remote: bool = False) -> bool:
+    """Dönen arama sonuçlarının gerçek robotik/otonom sistem sonuçları olup olmadığını doğrular."""
     if not items:
         return False
 
-    # Tek başına 'slam' veya 'ros' kelimesi yabancı radyo/oyun sitelerinde de geçtiği için,
-    # sonuçlarda mutlaka gerçek Türkçe robotik/otonom sistem terimlerinden biri aranır:
-    strict_turkish_robotics_tokens = (
-        "robotik",
-        "otonom",
-        "mobil robot",
-        "otomasyon",
-        "insansız",
-        "mühendislik",
-        "teknoloji",
+    strict_tokens = (
+        (
+            "robot",
+            "robotics",
+            "autonomous",
+            "lidar",
+            "slam",
+            "ros",
+            "vision",
+            "drone",
+            "uav",
+            "embedded",
+            "automation",
+        )
+        if is_global_remote
+        else (
+            "robotik",
+            "otonom",
+            "mobil robot",
+            "otomasyon",
+            "insansız",
+            "mühendislik",
+            "teknoloji",
+            "gömülü",
+            "görüntü",
+            "savunma",
+            "havacılık",
+            "robot",
+            "robotics",
+        )
     )
 
     relevant_hits = 0
@@ -141,20 +213,65 @@ def _is_relevant_robotics_serp(items: Sequence[dict[str, Any]]) -> bool:
             )
         ):
             continue
-        if any(tok in text_blob for tok in strict_turkish_robotics_tokens):
+        if any(tok in text_blob for tok in strict_tokens):
             relevant_hits += 1
 
-    return relevant_hits >= 2
+    return relevant_hits >= 1 if is_global_remote else relevant_hits >= 2
 
 
-def _fetch_yahoo_tr_via_playwright(live_query: str, max_results: int) -> list[dict[str, Any]]:
-    """DDGS/Bing anti-bot engeline veya SERP zehirlemesine takıldığında gerçek Playwright
-    Chromium tarayıcısıyla `tr.search.yahoo.com` üzerinden temiz sonuçları çeker.
+def _parse_yahoo_algo_results(html_content: str) -> list[dict[str, Any]]:
+    """Yahoo Arama HTML sayfasındaki `div.algo` organik sonuç kartlarını ayrıştırır."""
+    soup = BeautifulSoup(html_content, "html.parser")
+    extracted: list[dict[str, Any]] = []
+    for div in soup.select("div.algo"):
+        anchor = div.find("a", href=True)
+        h3 = div.find("h3")
+        comp_text = div.select_one(".compText")
+        if not anchor or not h3:
+            continue
+
+        raw_href = str(anchor.get("href") or "")
+        # Yahoo yönlendirme linki (/RU=https%3A%2F%2F.../RK=...) varsa gerçek hedef URL'yi çöz
+        ru_match = re.search(r"/RU=([^/]+)/RK=", raw_href)
+        clean_href = unquote(ru_match.group(1)) if ru_match else raw_href
+
+        # Başlıktaki Yahoo breadcrumb önekini ('sirket.com › tr Başlık') temizle
+        raw_title = h3.get_text(" ", strip=True)
+        span_crumb = h3.find("span")
+        if span_crumb:
+            crumb_txt = span_crumb.get_text(" ", strip=True)
+            if crumb_txt and raw_title.startswith(crumb_txt):
+                raw_title = raw_title[len(crumb_txt):].strip()
+
+        extracted.append(
+            {
+                "title": raw_title,
+                "href": clean_href,
+                "body": comp_text.get_text(" ", strip=True) if comp_text else "",
+            }
+        )
+    return extracted
+
+
+def _fetch_yahoo_via_playwright(
+    live_query: str,
+    max_results: int,
+    is_global_remote: bool = False,
+    pages_to_fetch: int = 2,
+) -> list[dict[str, Any]]:
+    """Gerçek Playwright Chromium tarayıcısıyla Yahoo Arama üzerinden çok sayfalı
+    (`b=1`, `b=8`, ...) temiz sonuçları çeker.
     """
     import asyncio
     from playwright.async_api import async_playwright
 
+    base_host = "https://search.yahoo.com/search" if is_global_remote else "https://tr.search.yahoo.com/search"
+    target_pages = max(1, min(int(pages_to_fetch), 3))
+
     async def _run_browser_search() -> list[dict[str, Any]]:
+        collected: list[dict[str, Any]] = []
+        seen_hrefs: set[str] = set()
+
         async with async_playwright() as pw:
             browser = await pw.chromium.launch(headless=True)
             context = await browser.new_context(
@@ -165,73 +282,69 @@ def _fetch_yahoo_tr_via_playwright(live_query: str, max_results: int) -> list[di
             )
             page = await context.new_page()
             try:
-                search_url = f"https://tr.search.yahoo.com/search?p={quote_plus(live_query)}"
-                await page.goto(search_url, timeout=15000, wait_until="domcontentloaded")
-                html_content = await page.content()
+                for page_idx in range(target_pages):
+                    start_offset = 1 + (page_idx * 7)
+                    search_url = f"{base_host}?p={quote_plus(live_query)}"
+                    if page_idx > 0:
+                        search_url += f"&b={start_offset}"
+
+                    await page.goto(search_url, timeout=15000, wait_until="domcontentloaded")
+                    html_content = await page.content()
+                    page_items = _parse_yahoo_algo_results(html_content)
+                    if not page_items:
+                        break
+
+                    new_on_page = 0
+                    for item in page_items:
+                        norm_h = item["href"].rstrip("/").lower()
+                        if norm_h not in seen_hrefs:
+                            seen_hrefs.add(norm_h)
+                            collected.append(item)
+                            new_on_page += 1
+                            if len(collected) >= max_results:
+                                return collected
+                    if new_on_page == 0:
+                        break
             finally:
                 try:
                     await page.close()
                     await context.close()
                 finally:
                     await browser.close()
+        return collected
 
-        soup = BeautifulSoup(html_content, "html.parser")
-        extracted: list[dict[str, Any]] = []
-        for div in soup.select("div.algo"):
-            anchor = div.find("a", href=True)
-            h3 = div.find("h3")
-            comp_text = div.select_one(".compText")
-            if not anchor or not h3:
-                continue
-
-            raw_href = str(anchor.get("href") or "")
-            # Yahoo yönlendirme linki (/RU=https%3A%2F%2F.../RK=...) varsa gerçek hedef URL'yi çöz
-            ru_match = re.search(r"/RU=([^/]+)/RK=", raw_href)
-            clean_href = unquote(ru_match.group(1)) if ru_match else raw_href
-
-            # Başlıktaki Yahoo breadcrumb önekini ('sirket.com › tr Başlık') temizle
-            raw_title = h3.get_text(" ", strip=True)
-            span_crumb = h3.find("span")
-            if span_crumb:
-                crumb_txt = span_crumb.get_text(" ", strip=True)
-                if crumb_txt and raw_title.startswith(crumb_txt):
-                    raw_title = raw_title[len(crumb_txt):].strip()
-
-            extracted.append(
-                {
-                    "title": raw_title,
-                    "href": clean_href,
-                    "body": comp_text.get_text(" ", strip=True) if comp_text else "",
-                }
-            )
-            if len(extracted) >= max_results:
-                break
-        return extracted
-
-    # Halihazırda çalışan bir asyncio döngüsü içindeysek (AutonomousPipeline.run_async),
-    # ayrı bir iş parçacığında (thread) yeni olay döngüsüyle çalıştır.
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(asyncio.run, _run_browser_search())
-        return future.result(timeout=25)
+        return future.result(timeout=35)
+
+
+# Eski yardımcı fonksiyon ismiyle tam geriye dönük uyumluluk
+_fetch_yahoo_tr_via_playwright = _fetch_yahoo_via_playwright
 
 
 def _default_ddg_search_backend(query: str, max_results: int) -> list[dict[str, Any]]:
     """Gerçek çalışma zamanında birincil olarak gerçek Playwright Chromium tarayıcısıyla
-    (`tr.search.yahoo.com`) anti-bot zehirlemesiz Türkçe arama sonuçlarını çeker;
-    tarayıcı araması başarısız olursa yedek olarak `DDGS` istemcisini sektörel doğrulamayla dener.
+    (Türkiye için `tr.search.yahoo.com`, yabancı Remote için `search.yahoo.com`) çok sayfalı
+    temiz sonuçları çeker; başarısız olursa yedek `DDGS` istemcisini sektörel doğrulamayla dener.
     """
+    is_remote = _is_remote_global_query(query)
     live_query = _adapt_dork_for_ddg_live(query)
+    desired = max(max_results, 14)
 
-    # 1. Aşama (Birincil): Gerçek Playwright Chromium tarayıcısı üzerinden arama
-    #    (DDGS/primp'in kelime kırpma ve yabancı SERP zehirlemesi sorunlarını %100 önler)
+    # 1. Aşama (Birincil): Çok sayfalı Playwright Chromium tarayıcı araması
     try:
-        pw_results = _fetch_yahoo_tr_via_playwright(live_query, max_results=max(max_results, 10))
-        if pw_results and _is_relevant_robotics_serp(pw_results):
+        pw_results = _fetch_yahoo_via_playwright(
+            live_query,
+            max_results=desired,
+            is_global_remote=is_remote,
+            pages_to_fetch=2,
+        )
+        if pw_results and _is_relevant_robotics_serp(pw_results, is_global_remote=is_remote):
             return pw_results
     except Exception as exc:
         logger.debug("Playwright birincil arama denemesi başarısız (%s): %s", live_query, exc)
 
-    # 2. Aşama (Yedek): Hızlı DDGS araması (yalnızca sıkı Türkçe sektörel doğrulamadan geçerse kabul edilir)
+    # 2. Aşama (Yedek): Hızlı DDGS araması (yalnızca sıkı sektörel doğrulamadan geçerse kabul edilir)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         try:
@@ -240,11 +353,11 @@ def _default_ddg_search_backend(query: str, max_results: int) -> list[dict[str, 
             with DDGS() as ddgs:
                 raw_results = ddgs.text(
                     live_query,
-                    region="tr-tr",
+                    region="wt-wt" if is_remote else "tr-tr",
                     max_results=None,
                 )
-                if raw_results and _is_relevant_robotics_serp(raw_results):
-                    return list(raw_results)[: max(max_results, 10)]
+                if raw_results and _is_relevant_robotics_serp(raw_results, is_global_remote=is_remote):
+                    return list(raw_results)[:desired]
         except Exception as exc:
             logger.warning("Yedek DDGS arama motoru hatası (%s): %s", live_query, exc)
 

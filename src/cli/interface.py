@@ -34,7 +34,8 @@ from rich.panel import Panel
 from rich.table import Table
 
 from src.config.settings import AppSettings, load_settings
-from src.database.db_manager import DatabaseManager, ManualATSRecord
+from src.database.db_manager import ApplicationRecord, DatabaseManager, ManualATSRecord
+from src.mailer.bounce_checker import BounceSyncSummary, sync_gmail_bounces
 from src.orchestrator.pipeline import PipelineRunSummary, run_pipeline
 from src.rag.chunker import chunk_pdf_document
 from src.rag.embedder import MultilingualEmbedder
@@ -56,9 +57,12 @@ class ParsedCLIArgs:
     dry_run: bool = True
     limit: int | None = None
     keywords: list[str] = field(default_factory=list)
-    location: str = "Türkiye"
+    location: str = "İstanbul"
     intent: str = "kariyer"
+    no_remote: bool = False
     stats: bool = False
+    history: bool = False
+    check_bounces: bool = False
     manual_list: bool = False
     ingest_pdfs: bool = False
     schedule: bool = False
@@ -128,8 +132,8 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
     parser.add_argument(
         "--location",
         type=str,
-        default="Türkiye",
-        help="Hedef ülke veya şehir (Varsayılan: Türkiye).",
+        default="İstanbul",
+        help="Hedef şehir veya ülke (Varsayılan: İstanbul ve Marmara yakın çevresi).",
     )
     parser.add_argument(
         "--intent",
@@ -138,9 +142,24 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
         help="Arama niyeti kelimesi (Varsayılan: kariyer).",
     )
     parser.add_argument(
+        "--no-remote",
+        action="store_true",
+        help="Yabancı şirketlerin EMEA/Türkiye Remote aramalarını devre dışı bırakır.",
+    )
+    parser.add_argument(
         "--stats",
         action="store_true",
         help="SQLite veritabanındaki genel başvuru istatistiklerini gösterir ve çıkar.",
+    )
+    parser.add_argument(
+        "--history",
+        action="store_true",
+        help="Son gönderilen/işlenen başvuru geçmişini (şirket, e-posta, durum) tablo olarak gösterir.",
+    )
+    parser.add_argument(
+        "--check-bounces",
+        action="store_true",
+        help="Gmail gelen kutusundaki teslim edilemeyen (mailer-daemon) iletileri salt-okunur tarar ve kara listeye işler.",
     )
     parser.add_argument(
         "--manual-list",
@@ -187,9 +206,12 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
         dry_run=effective_dry_run,
         limit=ns.limit,
         keywords=cleaned_keywords,
-        location=(ns.location or "Türkiye").strip(),
+        location=(ns.location or "İstanbul").strip(),
         intent=(ns.intent or "kariyer").strip(),
+        no_remote=bool(ns.no_remote),
         stats=bool(ns.stats),
+        history=bool(ns.history),
+        check_bounces=bool(ns.check_bounces),
         manual_list=bool(ns.manual_list),
         ingest_pdfs=bool(ns.ingest_pdfs),
         schedule=bool(ns.schedule),
@@ -198,19 +220,77 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
     )
 
 
-def render_stats_table(stats: dict[str, Any], console: Console) -> None:
+def render_stats_table(
+    stats: dict[str, Any],
+    console: Console,
+    daily_limit: int = 10,
+) -> None:
     """SQLite veritabanından alınan genel başvuru istatistiklerini `rich` tablosu olarak basar."""
+    cooldown_days = int(stats.get("cooldown_days", 60))
+    today_sent = int(stats.get("today_sent_count", 0))
+
     table = Table(title="📊 Otonom Kariyer Asistanı — Veritabanı İstatistikleri", show_lines=True)
     table.add_column("Metrik", style="cyan", no_wrap=True)
     table.add_column("Değer", style="bold green", justify="right")
 
-    table.add_row("Gerçek Gönderilen E-posta (SENT)", str(stats.get("sent_count", 0)))
+    table.add_row("Bugünkü Gönderim / Günlük Kota", f"{today_sent} / {daily_limit}")
+    table.add_row("Toplam Gerçek Gönderilen E-posta (SENT)", str(stats.get("sent_count", 0)))
+    table.add_row("Teslim Edilemeyen / Geri Dönen (BOUNCED)", str(stats.get("bounced_count", 0)))
     table.add_row("Simülasyon Kaydı (DRY_RUN)", str(stats.get("dry_run_count", 0)))
-    table.add_row("30 Gün Cooldown Nedeniyle Atlanan (SKIPPED)", str(stats.get("skipped_count", 0)))
+    table.add_row(f"{cooldown_days} Gün Cooldown Nedeniyle Atlanan (SKIPPED)", str(stats.get("skipped_count", 0)))
     table.add_row("Başarısız Gönderim Denemesi (FAILED)", str(stats.get("failed_count", 0)))
     table.add_row("Toplam İşlenen Başvuru Kaydı", str(stats.get("total_applications", 0)))
     table.add_row("Manuel ATS Kuyruğundaki Şirket Sayısı (MANUAL_ATS)", str(stats.get("manual_ats_count", 0)))
 
+    console.print(table)
+
+
+def render_history_table(records: Sequence[ApplicationRecord], console: Console) -> None:
+    """Son başvuru geçmişini `rich` tablosu olarak basar."""
+    table = Table(title="📜 Son Başvuru Geçmişi", show_lines=True)
+    table.add_column("Tarih", style="dim")
+    table.add_column("Şirket Adı", style="bold cyan")
+    table.add_column("Dil", justify="center")
+    table.add_column("Durum", style="bold green")
+    table.add_column("Alıcı E-posta", style="yellow")
+
+    if not records:
+        console.print(
+            Panel("Henüz veritabanında başvuru kaydı bulunmuyor.", title="Bilgi", border_style="yellow")
+        )
+        return
+
+    for rec in records:
+        short_date = rec.sent_at[:16].replace("T", " ")
+        table.add_row(short_date, rec.company_name, rec.language, rec.status.value, rec.target_email)
+
+    console.print(table)
+
+
+def render_bounce_sync_report(summary: BounceSyncSummary, console: Console) -> None:
+    """Gmail IMAP bounce senkronizasyon sonucunu terminale basar."""
+    if summary.error:
+        console.print(Panel(f"[yellow]{summary.error}[/yellow]", title="Bounce Taraması", border_style="yellow"))
+        return
+
+    if not summary.detected_bounces:
+        console.print(
+            Panel(
+                f"Toplam {summary.checked_messages} mailer-daemon bildirimi incelendi; yeni teslim edilemeyen adres bulunmadı.",
+                title="✅ Bounce Taraması Temiz",
+                border_style="green",
+            )
+        )
+        return
+
+    table = Table(
+        title=f"🛡️ Tespit Edilen Geri Dönen (Bounce) Adresler (Yeni: {summary.newly_recorded_count})",
+        show_lines=True,
+    )
+    table.add_column("E-posta Adresi", style="bold red")
+    table.add_column("Teslimat Hatası Nedeni", style="yellow")
+    for item in summary.detected_bounces:
+        table.add_row(item.email, item.reason[:100])
     console.print(table)
 
 
@@ -267,7 +347,9 @@ def render_pipeline_summary(summary: PipelineRunSummary, console: Console) -> No
     overview.add_row("Canlı Gönderilen E-posta (SENT)", str(summary.sent_count))
     overview.add_row("Simüle Edilen E-posta (DRY_RUN)", str(summary.dry_run_count))
     overview.add_row("Manuel ATS Listesine Ayrılan (MANUAL_ATS)", str(summary.manual_ats_count))
-    overview.add_row("30 Gün Kuralıyla Atlanan (COOLDOWN)", str(summary.cooldown_skipped_count))
+    overview.add_row("Cooldown Kuralıyla Atlanan (COOLDOWN)", str(summary.cooldown_skipped_count))
+    overview.add_row("Geçersiz MX / Bounce Korumasıyla Engellenen", str(summary.skipped_invalid_mx_count))
+    overview.add_row("Sektör Dışı / Perakende Elenen (IRRELEVANT)", str(summary.skipped_irrelevant_count))
     overview.add_row("Geçerli E-postası Olmayan (SKIP)", str(summary.skipped_no_email_count))
     overview.add_row("İzole Edilen Hata Sayısı (Fault Isolation)", str(summary.isolated_errors))
 
@@ -374,7 +456,22 @@ def run_cli(
 
     # 1. Yalnızca İstatistik Görüntüleme (--stats)
     if parsed.stats:
-        render_stats_table(resolved_db.get_statistics(), out_console)
+        render_stats_table(
+            resolved_db.get_statistics(),
+            out_console,
+            daily_limit=settings.mailer.daily_limit,
+        )
+        return 0
+
+    # 1.5. Son Başvuru Geçmişini Görüntüleme (--history)
+    if parsed.history:
+        render_history_table(resolved_db.get_recent_applications(limit=25), out_console)
+        return 0
+
+    # 1.6. Gmail Gelen Kutusu Bounce Taraması (--check-bounces)
+    if parsed.check_bounces:
+        sync_res = sync_gmail_bounces(settings.env, resolved_db)
+        render_bounce_sync_report(sync_res, out_console)
         return 0
 
     # 2. Yalnızca Manuel ATS Listesi Görüntüleme (--manual-list)
@@ -410,14 +507,17 @@ def run_cli(
 
     # 5. Standart Otonom Başvuru Pipeline Çalıştırması
     runner = pipeline_runner or run_pipeline
-    summary = runner(
-        keywords=parsed.keywords or None,
-        location=parsed.location,
-        intent=parsed.intent,
-        max_applications=parsed.limit,
-        dry_run=parsed.dry_run,
-        settings=settings,
-    )
+    run_kwargs: dict[str, Any] = {
+        "keywords": parsed.keywords or None,
+        "location": parsed.location,
+        "intent": parsed.intent,
+        "max_applications": parsed.limit,
+        "dry_run": parsed.dry_run,
+        "settings": settings,
+    }
+    if parsed.no_remote:
+        run_kwargs["include_remote_global"] = False
+    summary = runner(**run_kwargs)
     render_pipeline_summary(summary, out_console)
     return 0
 

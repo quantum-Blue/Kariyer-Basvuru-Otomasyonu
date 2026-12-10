@@ -293,7 +293,7 @@ class MailerSectionConfig(BaseModel):
     # Gmail hesabının spam'e düşmemesi için günlük maksimum gönderim limiti
     daily_limit: int = Field(default=10, ge=1, le=100)
     # Aynı şirkete/domain'e tekrar mail atmadan önce geçmesi gereken minimum gün sayısı
-    cooldown_days: int = Field(default=30, ge=1, le=365)
+    cooldown_days: int = Field(default=60, ge=1, le=365)
     # İki mail gönderimi arasındaki rastgele bekleme aralığı (saniye)
     min_delay_sec: float = Field(default=15.0, ge=0.0, le=600.0)
     max_delay_sec: float = Field(default=45.0, ge=0.1, le=1800.0)

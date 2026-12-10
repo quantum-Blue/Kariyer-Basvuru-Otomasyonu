@@ -12,7 +12,7 @@
 
 param(
     [string]$RunTime = "09:00",
-    [int]$DailyLimit = 5
+    [int]$DailyLimit = 10
 )
 
 $ErrorActionPreference = "Stop"
@@ -27,7 +27,9 @@ if (-not (Test-Path $PythonExe)) {
 }
 
 # Arka planda penceresiz (Hidden) çalışacak komut argümanları
-$ActionArgs = "-NoProfile -WindowStyle Hidden -Command `"Set-Location '$ProjectRoot'; `$env:PYTHONPATH=''; & '$PythonExe' '$MainPy' --no-dry-run --limit $DailyLimit --keywords 'ROS 2' 'SLAM' 'Otonom Sistemler' 'Bilgisayarlı Görü'`""
+# Not: --keywords verilmediği için sistem her gün rotasyonlu İstanbul/Marmara + Yabancı Remote
+#      robotik/otonom/görüntü işleme/gömülü sistem havuzunu otomatik tarar!
+$ActionArgs = "-NoProfile -WindowStyle Hidden -Command `"Set-Location '$ProjectRoot'; `$env:PYTHONPATH=''; & '$PythonExe' '$MainPy' --no-dry-run --limit $DailyLimit`""
 
 $Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $ActionArgs -WorkingDirectory $ProjectRoot
 $Trigger = New-ScheduledTaskTrigger -Daily -At $RunTime

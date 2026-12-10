@@ -50,7 +50,8 @@ class ApplicationStatus(str, Enum):
     SENT = "SENT"            # Gerçek SMTP üzerinden başarıyla gönderildi (Cooldown ve Kotayı etkiler!)
     DRY_RUN = "DRY_RUN"      # Simülasyon modunda üretildi, gerçek mail atılmadı (Cooldown'u etkilemez)
     FAILED = "FAILED"        # SMTP / Ağ hatası nedeniyle gönderilemedi (Cooldown'u etkilemez)
-    SKIPPED = "SKIPPED"      # Cooldown veya geçerli e-posta yokluğu nedeniyle atlandı
+    SKIPPED = "SKIPPED"      # Cooldown, geçersiz MX veya e-posta yokluğu nedeniyle atlandı
+    BOUNCED = "BOUNCED"      # Sunucu tarafından geri dönen (teslim edilemeyen) e-posta kaydı
 
 
 @dataclass(frozen=True)
@@ -137,7 +138,7 @@ class DatabaseManager:
     def __init__(
         self,
         sqlite_path: str | Path = "data/career_assistant.db",
-        cooldown_days: int = 30,
+        cooldown_days: int = 60,
     ) -> None:
         if cooldown_days <= 0:
             raise DatabaseError(f"cooldown_days pozitif bir tam sayı olmalıdır, alınan: {cooldown_days}")
@@ -213,6 +214,21 @@ class DatabaseManager:
                     discovered_at TEXT NOT NULL
                 )
                 """
+            )
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS bounced_emails (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    email TEXT NOT NULL UNIQUE,
+                    email_domain TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    detected_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_bounced_domain ON bounced_emails(email_domain)"
             )
 
     def record_application(
@@ -315,7 +331,7 @@ class DatabaseManager:
             # Kural A: Birebir e-posta adresi eşleşmesi
             if clean_email and prev_email and clean_email == prev_email:
                 reason = (
-                    f"30 Gün Kuralı (E-posta Eşleşmesi): '{clean_email}' adresine "
+                    f"{self.cooldown_days} Gün Kuralı (E-posta Eşleşmesi): '{clean_email}' adresine "
                     f"{prev_sent_at} tarihinde zaten başvuru gönderilmiş."
                 )
                 return CooldownCheckResult(
@@ -334,7 +350,7 @@ class DatabaseManager:
                 for p_dom in candidate_prev_domains:
                     if _domains_share_company_identity(q_dom, p_dom):
                         reason = (
-                            f"30 Gün Kuralı (Domain Eşleşmesi): '{q_dom}' (eşleşen: '{p_dom}', "
+                            f"{self.cooldown_days} Gün Kuralı (Domain Eşleşmesi): '{q_dom}' (eşleşen: '{p_dom}', "
                             f"önceki mail: '{prev_email}') şirketine {prev_sent_at} tarihinde "
                             f"zaten başvuru gönderilmiş."
                         )
@@ -480,6 +496,93 @@ class DatabaseManager:
             for r in rows
         ]
 
+    def record_bounce(
+        self,
+        email: str,
+        reason: str = "",
+        detected_at: datetime | None = None,
+    ) -> bool:
+        """Teslim edilemeyen (bounce / geçersiz MX / ölü mail sunucusu) bir e-posta adresini
+        kalıcı olarak `bounced_emails` tablosuna kaydeder ve varsa `applications` tablosundaki
+        ilgili `SENT` kayıtlarının hata açıklamasını günceller.
+
+        Returns:
+            Yeni bir bounce kaydı eklendiyse `True`, zaten kayıtlıysa `False`.
+        """
+        clean_email = clean_raw_email_string(email)
+        if not clean_email or "@" not in clean_email:
+            return False
+
+        email_dom = _extract_email_domain(clean_email)
+        ts_iso = _to_utc_datetime(detected_at).isoformat()
+
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id FROM bounced_emails WHERE email = ?",
+                (clean_email,),
+            ).fetchone()
+            conn.execute(
+                """
+                INSERT INTO bounced_emails (email, email_domain, reason, detected_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(email) DO UPDATE SET
+                    reason = CASE WHEN excluded.reason != '' THEN excluded.reason ELSE bounced_emails.reason END,
+                    detected_at = excluded.detected_at
+                """,
+                (clean_email, email_dom, (reason or "").strip()[:500], ts_iso),
+            )
+            # Daha önce SENT olarak kaydedilmiş fakat sonradan mailer-daemon ile geri dönmüşse işaretle
+            conn.execute(
+                """
+                UPDATE applications
+                SET status = ?, error_message = ?
+                WHERE target_email = ? AND status = ?
+                """,
+                (
+                    ApplicationStatus.BOUNCED.value,
+                    (reason or "Mail Delivery Subsystem: İleti teslim edilemedi")[:500],
+                    clean_email,
+                    ApplicationStatus.SENT.value,
+                ),
+            )
+
+        return existing is None
+
+    def is_bounced(self, email: str) -> bool:
+        """Verilen e-posta adresinin daha önce teslim edilemeyenler (`bounced_emails`)
+        listesine eklenip eklenmediğini kontrol eder.
+        """
+        clean_email = clean_raw_email_string(email)
+        if not clean_email:
+            return False
+
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM bounced_emails WHERE email = ? LIMIT 1",
+                (clean_email,),
+            ).fetchone()
+        return row is not None
+
+    def get_bounced_emails(self) -> list[dict[str, str]]:
+        """Teslim edilemeyen tüm e-posta kayıtlarını yeniden eskiye döndürür."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT email, email_domain, reason, detected_at
+                FROM bounced_emails
+                ORDER BY id DESC
+                """
+            ).fetchall()
+        return [
+            {
+                "email": str(r["email"]),
+                "email_domain": str(r["email_domain"]),
+                "reason": str(r["reason"]),
+                "detected_at": str(r["detected_at"]),
+            }
+            for r in rows
+        ]
+
     def get_statistics(self) -> dict[str, Any]:
         """CLI (`--stats`) raporlaması için veritabanındaki tüm kayıtların özet sayılarını döndürür."""
         with self._connect() as conn:
@@ -489,12 +592,16 @@ class DatabaseManager:
             ats_row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM manual_ats_queue"
             ).fetchone()
+            bounced_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM bounced_emails"
+            ).fetchone()
 
         counts: dict[str, int] = {
             ApplicationStatus.SENT.value: 0,
             ApplicationStatus.DRY_RUN.value: 0,
             ApplicationStatus.FAILED.value: 0,
             ApplicationStatus.SKIPPED.value: 0,
+            ApplicationStatus.BOUNCED.value: 0,
         }
         for r in status_rows:
             st = str(r["status"])
@@ -502,12 +609,16 @@ class DatabaseManager:
 
         total_apps = sum(counts.values())
         manual_ats_cnt = int(ats_row["cnt"]) if ats_row is not None else 0
+        bounced_table_cnt = int(bounced_row["cnt"]) if bounced_row is not None else 0
 
         return {
             "sent_count": counts[ApplicationStatus.SENT.value],
             "dry_run_count": counts[ApplicationStatus.DRY_RUN.value],
             "failed_count": counts[ApplicationStatus.FAILED.value],
             "skipped_count": counts[ApplicationStatus.SKIPPED.value],
+            "bounced_count": max(counts[ApplicationStatus.BOUNCED.value], bounced_table_cnt),
+            "today_sent_count": self.get_today_sent_count(),
+            "cooldown_days": self.cooldown_days,
             "total_applications": total_apps,
             "manual_ats_count": manual_ats_cnt,
         }

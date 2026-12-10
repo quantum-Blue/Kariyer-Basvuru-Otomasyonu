@@ -41,6 +41,7 @@ from typing import Any
 
 from src.config.settings import EnvConfig
 from src.database.db_manager import ApplicationStatus, DatabaseManager
+from src.mailer.email_verifier import EmailDeliverabilityVerifier
 from src.scraper.email_extractor import EmailTier, classify_email_address, clean_raw_email_string
 from src.utils.logger import get_logger
 
@@ -137,6 +138,7 @@ class EmailSender:
         max_delay_sec: float = 45.0,
         smtp_factory: Callable[[str, int, float], Any] | None = None,
         sleep_func: Callable[[float], None] | None = None,
+        email_verifier: EmailDeliverabilityVerifier | None = None,
     ) -> None:
         if daily_limit <= 0:
             raise ValueError(f"daily_limit pozitif olmalıdır, alınan: {daily_limit}")
@@ -153,6 +155,7 @@ class EmailSender:
         self.max_delay_sec = float(max_delay_sec)
         self._smtp_factory = smtp_factory or _default_smtp_ssl_factory
         self._sleep_func = sleep_func or time.sleep
+        self._email_verifier = email_verifier
         self._live_sent_in_session: int = 0
 
     def send_application_email(
@@ -169,7 +172,7 @@ class EmailSender:
         clean_recipient = clean_raw_email_string(recipient_email)
 
         # ------------------------------------------------------------------
-        # KAPI 1: SON SAVUNMA HATTI — Alıcı E-posta Kara Liste Kontrolü
+        # KAPI 1: SON SAVUNMA HATTI — Kara Liste, Bounce ve DNS MX Kontrolü
         # ------------------------------------------------------------------
         tier = classify_email_address(clean_recipient)
         if not clean_recipient or tier == EmailTier.BLACKLISTED:
@@ -183,8 +186,34 @@ class EmailSender:
                 error_message=err,
             )
 
+        # Daha önce Mailer-Daemon ile geri dönmüş (bounced) bir adrese asla tekrar gönderme!
+        if self.db_manager.is_bounced(clean_recipient):
+            err = f"Alıcı adresi daha önce teslim edilemediği (BOUNCED) için engellendi: '{clean_recipient}'"
+            logger.warning(err)
+            return SendResult(
+                outcome=SendOutcome.INVALID_RECIPIENT,
+                recipient_email=clean_recipient,
+                company_name=company_name,
+                subject=subject,
+                error_message=err,
+            )
+
+        # Ücretsiz DNS MX teslim edilebilirlik doğrulaması (etkinse)
+        if self._email_verifier is not None:
+            mx_res = self._email_verifier.verify_email(clean_recipient)
+            if not mx_res.is_deliverable:
+                logger.warning("Alıcı DNS MX doğrulamasından geçemedi (%s): %s", clean_recipient, mx_res.reason)
+                self.db_manager.record_bounce(email=clean_recipient, reason=mx_res.reason)
+                return SendResult(
+                    outcome=SendOutcome.INVALID_RECIPIENT,
+                    recipient_email=clean_recipient,
+                    company_name=company_name,
+                    subject=subject,
+                    error_message=mx_res.reason,
+                )
+
         # ------------------------------------------------------------------
-        # KAPI 2: 30 GÜN KURALI (E-POSTA + DOMAIN COOLDOWN) KONTROLÜ
+        # KAPI 2: COOLDOWN (60 GÜN E-POSTA + DOMAIN) KONTROLÜ
         # ------------------------------------------------------------------
         cooldown_check = self.db_manager.check_cooldown(
             target_email=clean_recipient,
@@ -192,7 +221,7 @@ class EmailSender:
             reference_time=reference_time,
         )
         if cooldown_check.in_cooldown:
-            logger.info("Gönderim 30 gün kuralına takıldı: %s", cooldown_check.reason)
+            logger.info("Gönderim cooldown kuralına takıldı: %s", cooldown_check.reason)
             self.db_manager.record_application(
                 company_name=company_name,
                 company_url=company_url,

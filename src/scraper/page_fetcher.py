@@ -157,33 +157,46 @@ _GENERIC_TITLE_SEGMENTS: frozenset[str] = frozenset(
         "technology",
         "ürünler",
         "products",
+        "ar-ge",
+        "arge",
+        "r&d",
+        "gömülü sistemler",
+        "embedded systems",
+        "otonom sistemler",
+        "autonomous systems",
     }
 )
 
 
 def _extract_clean_company_name(raw_title: str, origin: str) -> str:
-    """Sayfa başlığından ('Autonomous Mobile Robots | Rovion Robotics' veya 'TEKNOLOJİ – Phobos')
-    jenerik sekme kelimelerini atlayıp alan adı köküyle (domain stem) örtüşen gerçek şirket adını çıkarır.
+    """Sayfa başlığından ('AR-GE - Gömülü Sistemler - A-Group' veya 'Autonomous Mobile Robots | Rovion Robotics')
+    kelime içi tireleri ('AR-GE', 'A-Group') bölmeden jenerik sekme kelimelerini atlayıp
+    alan adı köküyle örtüşen gerçek şirket adını çıkarır.
     """
     fallback_host = urlparse(origin).netloc.removeprefix("www.")
     if not raw_title or not raw_title.strip():
         return fallback_host
 
-    parts = [p.strip() for p in re.split(r"\s*[|\-–—•:]\s*", raw_title) if p.strip()]
+    # Kelime içi tireleri ('AR-GE', 'A-Group') bölmemek için yalnızca boşluklu ayırıcılardan veya | / – / — karakterlerinden böl
+    parts = [p.strip() for p in re.split(r"\s*[|–—•]\s*|\s+[\-:]\s+", raw_title) if p.strip()]
     if not parts:
         return fallback_host
 
-    # 1. Öncelik: Alan adı köküyle (örn. 'rovionrobotics' -> 'rovion', 'phobosrobotics' -> 'phobos')
-    #    örtüşen başlık parçasını seç (Örn: 'Autonomous Mobile Robots | Rovion Robotics' -> 'Rovion Robotics')
+    # 1. Öncelik: Alan adı köküyle (örn. 'a-group' -> 'agroup', 'rovionrobotics' -> 'rovion')
+    #    örtüşen başlık parçasını seç
     domain_stem = fallback_host.split(".")[0].lower()
     for remove_suffix in ("robotics", "robotik", "teknoloji", "tech", "otomasyon"):
         if domain_stem.endswith(remove_suffix) and len(domain_stem) > len(remove_suffix) + 2:
             domain_stem = domain_stem[: -len(remove_suffix)]
             break
 
-    if len(domain_stem) >= 3:
+    compact_stem = re.sub(r"[^a-z0-9]", "", domain_stem)
+    if len(compact_stem) >= 3:
         for part in parts:
-            if part.lower() not in _GENERIC_TITLE_SEGMENTS and domain_stem in part.lower():
+            if part.lower() in _GENERIC_TITLE_SEGMENTS:
+                continue
+            compact_part = re.sub(r"[^a-z0-9]", "", part.lower())
+            if compact_stem in compact_part:
                 return part
 
     # 2. Öncelik: Jenerik olmayan ilk anlamlı başlık parçasını seç
@@ -191,7 +204,72 @@ def _extract_clean_company_name(raw_title: str, origin: str) -> str:
         if part.lower() not in _GENERIC_TITLE_SEGMENTS and len(part) >= 2:
             return part
 
-    return parts[0] if parts else fallback_host
+    return fallback_host
+
+
+# Ana sayfadan otomatik keşfedilecek iç link yolları için anahtar kelimeler
+_INTERNAL_DISCOVERY_KEYWORDS: tuple[str, ...] = (
+    "kariyer",
+    "career",
+    "insan-kaynak",
+    "insankaynak",
+    "jobs",
+    "join",
+    "iletisim",
+    "iletişim",
+    "contact",
+    "bize-ulas",
+    "hakkimizda",
+    "hakkımızda",
+    "about",
+    "kurumsal",
+)
+
+
+def _discover_priority_internal_links(
+    links: Sequence[str],
+    origin: str,
+    max_links: int = 4,
+) -> list[str]:
+    """Ana sayfada gerçekten var olan `/tr/kariyer`, `/tr/iletisim`, `/insan-kaynaklari`
+    gibi kurumsal iç linkleri tespit ederek kör 404 denemelerini azaltır.
+    """
+    origin_host = urlparse(origin).netloc.lower().removeprefix("www.")
+    if not origin_host:
+        return []
+
+    scored: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for raw_link in links:
+        if not isinstance(raw_link, str) or not raw_link.startswith(("http://", "https://")):
+            continue
+        parsed = urlparse(raw_link)
+        link_host = (parsed.netloc or "").lower().removeprefix("www.")
+        if link_host != origin_host:
+            continue
+        path_lower = (parsed.path or "").lower().rstrip("/")
+        if not path_lower or path_lower.endswith((".pdf", ".jpg", ".png", ".zip", ".svg")):
+            continue
+        clean_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
+        norm = clean_url.lower()
+        if norm in seen:
+            continue
+
+        # Kariyer/İK linklerine en yüksek, iletişim ve hakkımızda linklerine ikinci öncelik ver
+        priority = 0
+        if any(k in path_lower for k in ("kariyer", "career", "jobs", "join", "insan-kaynak")):
+            priority = 3
+        elif any(k in path_lower for k in ("iletisim", "iletişim", "contact", "bize-ulas")):
+            priority = 2
+        elif any(k in path_lower for k in ("hakkimizda", "hakkımızda", "about", "kurumsal")):
+            priority = 1
+
+        if priority > 0:
+            seen.add(norm)
+            scored.append((priority, clean_url))
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return [url for _, url in scored[:max_links]]
 
 
 class PlaywrightPageFetcher:
@@ -203,6 +281,8 @@ class PlaywrightPageFetcher:
         rate_limiter: RateLimiter | None = None,
         target_subpages: Sequence[str] | None = None,
         user_agent: str | None = None,
+        fast_fail_on_network_error: bool = False,
+        discover_internal_links: bool = False,
     ) -> None:
         if timeout_ms <= 0:
             raise ValueError(f"timeout_ms pozitif olmalıdır, alınan: {timeout_ms}")
@@ -216,6 +296,8 @@ class PlaywrightPageFetcher:
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
         )
+        self.fast_fail_on_network_error = bool(fast_fail_on_network_error)
+        self.discover_internal_links = bool(discover_internal_links)
 
     async def fetch_single_page(
         self,
@@ -344,10 +426,43 @@ class PlaywrightPageFetcher:
         main_page = await self.fetch_single_page(clean_entry, context)
         if main_page.ok:
             successful_pages.append(main_page)
+        elif self.fast_fail_on_network_error and main_page.status_code == 0:
+            # Sunucu DNS/bağlantı/timeout hatası verdiyse 8 alt sayfada boşuna 160 sn harcama!
+            logger.debug(
+                "Ana sayfa ağ hatası nedeniyle hızlı atlandı (fast-fail): %s (%s)",
+                clean_entry,
+                main_page.error,
+            )
+            return CompanyScrapeResult(
+                base_url=origin,
+                company_name=urlparse(origin).netloc.removeprefix("www."),
+                language="EN",
+                combined_text="",
+                combined_html="",
+                all_links=[],
+                pages=[],
+            )
 
-        # 2. Alt sayfaları (/kariyer, /hakkimizda vb.) oluştur ve henüz ziyaret edilmemiş olanları çek
-        for sub_path in self.target_subpages:
-            sub_url = f"{origin.rstrip('/')}/{sub_path.lstrip('/')}".rstrip("/")
+        # 2. Alt sayfaları oluştur: Gerçek iç link keşfi etkinse önce ana sayfadaki gerçek
+        #    kariyer/iletişim/hakkımızda linklerini gez, ardından standart alt sayfaları dene
+        candidate_sub_urls: list[str] = []
+        if self.discover_internal_links and main_page.ok:
+            candidate_sub_urls.extend(
+                _discover_priority_internal_links(main_page.links, origin, max_links=4)
+            )
+            # İç linklerden zaten kariyer/iletişim bulunduysa sadece en kritik fallback yollarını ekle
+            fallback_paths = (
+                self.target_subpages[:4] if len(candidate_sub_urls) >= 2 else self.target_subpages
+            )
+            for sub_path in fallback_paths:
+                candidate_sub_urls.append(f"{origin.rstrip('/')}/{sub_path.lstrip('/')}".rstrip("/"))
+            # Hız optimizasyonu: Şirket başına maksimum 6 alt sayfa ziyareti
+            candidate_sub_urls = candidate_sub_urls[:6]
+        else:
+            for sub_path in self.target_subpages:
+                candidate_sub_urls.append(f"{origin.rstrip('/')}/{sub_path.lstrip('/')}".rstrip("/"))
+
+        for sub_url in candidate_sub_urls:
             if sub_url.lower() in visited_urls:
                 continue
             visited_urls.add(sub_url.lower())
