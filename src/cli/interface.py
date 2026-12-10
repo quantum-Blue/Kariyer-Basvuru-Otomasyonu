@@ -36,11 +36,21 @@ from rich.table import Table
 from src.config.settings import AppSettings, load_settings
 from src.database.db_manager import ApplicationRecord, DatabaseManager, ManualATSRecord
 from src.mailer.bounce_checker import BounceSyncSummary, sync_gmail_bounces
+from src.mailer.email_sender import SMTPConfig
 from src.orchestrator.pipeline import PipelineRunSummary, run_pipeline
 from src.rag.chunker import chunk_pdf_document
 from src.rag.embedder import MultilingualEmbedder
 from src.rag.pdf_loader import extract_text_from_pdf
 from src.rag.vector_store import VectorStoreManager
+from src.reporting.digest_mailer import build_weekly_digest_email, send_digest_email
+from src.reporting.report_exporter import DEFAULT_EXPORT_DIR, export_all_reports_to_csv
+from src.scraper.domain_filter import DomainFilter
+from src.scraper.technopark_harvester import (
+    DEFAULT_SEED_POOL_PATH,
+    SeedPoolManager,
+    TechnoparkHarvester,
+    TechnoparkHarvestResult,
+)
 from src.utils.logger import get_logger, setup_logging
 
 logger = get_logger(__name__)
@@ -65,6 +75,10 @@ class ParsedCLIArgs:
     check_bounces: bool = False
     manual_list: bool = False
     ingest_pdfs: bool = False
+    refresh_seeds: bool = False
+    export_csv: bool = False
+    send_digest: bool = False
+    digest_days: int = 7
     schedule: bool = False
     config_path: str = "config/settings.yaml"
     env_path: str = ".env"
@@ -172,6 +186,27 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
         help="cv/ ve portfolio/ klasörlerindeki PDF belgelerini okuyup ChromaDB'ye kaydeder.",
     )
     parser.add_argument(
+        "--refresh-seeds",
+        action="store_true",
+        help="İTÜ ARI, Teknopark İstanbul, Bilişim Vadisi ve YTÜ Teknopark dizinlerinden data/seed_companies.json havuzunu günceller.",
+    )
+    parser.add_argument(
+        "--export-csv",
+        action="store_true",
+        help="Başvuru geçmişini ve Manuel ATS listesini Excel uyumlu CSV olarak exports/ klasörüne dışa aktarır.",
+    )
+    parser.add_argument(
+        "--send-digest",
+        action="store_true",
+        help="Son N günün özet raporunu oluşturur (--dry-run ile önizler, --no-dry-run ile kendi Gmail adresinize gönderir).",
+    )
+    parser.add_argument(
+        "--digest-days",
+        type=_positive_int_validator,
+        default=7,
+        help="--send-digest raporu için kaç gün geriye bakılacağı (Varsayılan: 7 gün).",
+    )
+    parser.add_argument(
         "--schedule",
         action="store_true",
         help="Günlük otonom zamanlayıcı (daemon) modunu başlatır.",
@@ -214,6 +249,10 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> ParsedCLIArgs:
         check_bounces=bool(ns.check_bounces),
         manual_list=bool(ns.manual_list),
         ingest_pdfs=bool(ns.ingest_pdfs),
+        refresh_seeds=bool(ns.refresh_seeds),
+        export_csv=bool(ns.export_csv),
+        send_digest=bool(ns.send_digest),
+        digest_days=int(ns.digest_days),
         schedule=bool(ns.schedule),
         config_path=str(ns.config),
         env_path=str(ns.env_file),
@@ -224,6 +263,7 @@ def render_stats_table(
     stats: dict[str, Any],
     console: Console,
     daily_limit: int = 10,
+    seed_pool_count: int | None = None,
 ) -> None:
     """SQLite veritabanından alınan genel başvuru istatistiklerini `rich` tablosu olarak basar."""
     cooldown_days = int(stats.get("cooldown_days", 60))
@@ -241,8 +281,40 @@ def render_stats_table(
     table.add_row("Başarısız Gönderim Denemesi (FAILED)", str(stats.get("failed_count", 0)))
     table.add_row("Toplam İşlenen Başvuru Kaydı", str(stats.get("total_applications", 0)))
     table.add_row("Manuel ATS Kuyruğundaki Şirket Sayısı (MANUAL_ATS)", str(stats.get("manual_ats_count", 0)))
+    if seed_pool_count is not None:
+        table.add_row("Teknopark Tohum Havuzu (seed_companies.json)", str(seed_pool_count))
 
     console.print(table)
+
+
+def render_technopark_harvest_report(
+    result: TechnoparkHarvestResult,
+    total_saved: int,
+    seed_file: Path,
+    console: Console,
+) -> None:
+    """4 İstanbul/Gebze teknoparkından yapılan firma hasadının özet tablosunu basar."""
+    table = Table(title="🏭 Teknopark Firma Havuzu Hasat Raporu", show_lines=True)
+    table.add_column("Teknopark", style="bold cyan")
+    table.add_column("İncelenen Kayıt", justify="right", style="dim")
+    table.add_column("Hedef Ar-Ge Şirketi", justify="right", style="bold green")
+    table.add_column("Durum", style="yellow")
+
+    for park, count in result.counts_by_park.items():
+        raw_cnt = result.raw_seen_by_park.get(park, 0)
+        err = result.errors_by_park.get(park, "")
+        status_txt = f"Hata (İzole): {err[:60]}" if err else "Başarılı"
+        table.add_row(park, str(raw_cnt), str(count), status_txt)
+
+    console.print(table)
+    console.print(
+        Panel(
+            f"[bold green]✅ Toplam {total_saved} benzersiz İstanbul/Gebze teknopark Ar-Ge şirketi "
+            f"yerel havuza kaydedildi:[/bold green] {seed_file}",
+            title="Teknopark Tohum Havuzu Güncellendi",
+            border_style="green",
+        )
+    )
 
 
 def render_history_table(records: Sequence[ApplicationRecord], console: Console) -> None:
@@ -340,6 +412,8 @@ def render_pipeline_summary(summary: PipelineRunSummary, console: Console) -> No
     overview.add_column("Sonuç", style="bold white", justify="right")
 
     overview.add_row("Çalışma Modu", mode_label)
+    if summary.seed_candidates_loaded > 0:
+        overview.add_row("Teknopark Havuzundan Yüklenen Aday", str(summary.seed_candidates_loaded))
     overview.add_row("Çalıştırılan Dork Sorgu Sayısı", str(len(summary.queries_executed)))
     overview.add_row("Ham Arama Motoru Sonucu", str(summary.total_search_results))
     overview.add_row("Elenen Rehber/Liste Sitesi (Anti-Aggregator)", str(summary.filtered_aggregator_count))
@@ -352,6 +426,10 @@ def render_pipeline_summary(summary: PipelineRunSummary, console: Console) -> No
     overview.add_row("Sektör Dışı / Perakende Elenen (IRRELEVANT)", str(summary.skipped_irrelevant_count))
     overview.add_row("Geçerli E-postası Olmayan (SKIP)", str(summary.skipped_no_email_count))
     overview.add_row("İzole Edilen Hata Sayısı (Fault Isolation)", str(summary.isolated_errors))
+    if summary.csv_exported_path:
+        overview.add_row("Güncellenen CSV Raporu", summary.csv_exported_path)
+    if summary.digest_email_sent:
+        overview.add_row("Kendinize Özet E-posta", "GÖNDERİLDİ")
 
     console.print(overview)
 
@@ -417,6 +495,10 @@ def run_cli(
     console: Console | None = None,
     db_manager: DatabaseManager | None = None,
     pipeline_runner: Callable[..., PipelineRunSummary] | None = None,
+    seed_pool_path: str | Path = DEFAULT_SEED_POOL_PATH,
+    export_dir: str | Path = DEFAULT_EXPORT_DIR,
+    harvester: TechnoparkHarvester | None = None,
+    smtp_factory: Callable[[str, int, float], Any] | None = None,
 ) -> int:
     """CLI argümanlarını ayrıştırır ve ilgili komutu (`--stats`, `--manual-list`, pipeline vb.) çalıştırır.
 
@@ -456,10 +538,13 @@ def run_cli(
 
     # 1. Yalnızca İstatistik Görüntüleme (--stats)
     if parsed.stats:
+        seed_mgr = SeedPoolManager(seed_pool_path)
+        seed_cnt = seed_mgr.count() if seed_mgr.exists() else None
         render_stats_table(
             resolved_db.get_statistics(),
             out_console,
             daily_limit=settings.mailer.daily_limit,
+            seed_pool_count=seed_cnt,
         )
         return 0
 
@@ -472,6 +557,83 @@ def run_cli(
     if parsed.check_bounces:
         sync_res = sync_gmail_bounces(settings.env, resolved_db)
         render_bounce_sync_report(sync_res, out_console)
+        return 0
+
+    # 1.7. İstanbul/Gebze Teknopark Tohum Havuzunu Güncelleme (--refresh-seeds)
+    if parsed.refresh_seeds:
+        domain_filter = DomainFilter(
+            blacklisted_domains=settings.scraper.blacklisted_domains,
+            blacklisted_title_patterns=settings.scraper.blacklisted_title_patterns,
+        )
+        active_harvester = harvester or TechnoparkHarvester(domain_filter=domain_filter)
+        harvest_res = active_harvester.harvest_all()
+        seed_mgr = SeedPoolManager(seed_pool_path)
+        saved_seeds = seed_mgr.save_seeds(harvest_res.companies, merge_existing=True)
+        render_technopark_harvest_report(
+            result=harvest_res,
+            total_saved=len(saved_seeds),
+            seed_file=seed_mgr.seed_file,
+            console=out_console,
+        )
+        return 0
+
+    # 1.8. Excel Uyumlu CSV Dışa Aktarımı (--export-csv)
+    if parsed.export_csv:
+        csv_res = export_all_reports_to_csv(resolved_db, export_dir=export_dir)
+        out_console.print(
+            Panel(
+                f"[bold green]✅ Excel uyumlu (UTF-8-BOM) CSV raporları güncellendi:[/bold green]\n"
+                f"• Başvuru Geçmişi : [cyan]{csv_res.applications_csv_path}[/cyan] ({csv_res.applications_exported} kayıt)\n"
+                f"• Manuel ATS Listesi: [cyan]{csv_res.manual_ats_csv_path}[/cyan] ({csv_res.manual_ats_exported} kayıt)",
+                title="📊 CSV Dışa Aktarım Tamamlandı",
+                border_style="green",
+            )
+        )
+        return 0
+
+    # 1.9. Haftalık / Son N Günlük Özet Raporu (--send-digest)
+    if parsed.send_digest:
+        csv_res = export_all_reports_to_csv(resolved_db, export_dir=export_dir)
+        digest = build_weekly_digest_email(
+            db_manager=resolved_db,
+            days=parsed.digest_days,
+            daily_limit=settings.mailer.daily_limit,
+            sender_name=settings.env.sender_name,
+            csv_export=csv_res,
+        )
+        send_res = send_digest_email(
+            smtp_config=SMTPConfig.from_env_config(settings.env),
+            content=digest,
+            dry_run=parsed.dry_run,
+            force_send_if_empty=True,
+            smtp_factory=smtp_factory,
+        )
+        if parsed.dry_run:
+            out_console.print(
+                Panel(
+                    f"[bold yellow]Konu:[/bold yellow] {digest.subject}\n\n{digest.body}",
+                    title="📧 Özet Rapor Önizleme (DRY-RUN — E-posta Gönderilmedi)",
+                    border_style="yellow",
+                )
+            )
+        elif send_res.sent:
+            out_console.print(
+                Panel(
+                    f"[bold green]✅ Özet rapor e-postası başarıyla gönderildi:[/bold green] {send_res.recipient}\n"
+                    f"Konu: {send_res.subject}",
+                    title="📧 Özet Rapor Gönderildi",
+                    border_style="green",
+                )
+            )
+        else:
+            out_console.print(
+                Panel(
+                    f"[bold red]⚠️ Özet rapor gönderilemedi:[/bold red] {send_res.error_message}",
+                    title="Özet Rapor Hatası",
+                    border_style="red",
+                )
+            )
+            return 1
         return 0
 
     # 2. Yalnızca Manuel ATS Listesi Görüntüleme (--manual-list)

@@ -478,23 +478,106 @@ class DatabaseManager:
                 (max(1, int(limit)),),
             ).fetchall()
 
+        return [self._row_to_application_record(r) for r in rows]
+
+    @staticmethod
+    def _row_to_application_record(r: sqlite3.Row) -> ApplicationRecord:
+        """SQLite satırını `ApplicationRecord` veri nesnesine dönüştürür."""
+        return ApplicationRecord(
+            id=int(r["id"]),
+            company_name=str(r["company_name"]),
+            company_url=str(r["company_url"]),
+            company_domain=str(r["company_domain"]),
+            target_email=str(r["target_email"]),
+            email_domain=str(r["email_domain"]),
+            status=ApplicationStatus(str(r["status"])),
+            language=str(r["language"]),
+            subject=str(r["subject"]),
+            body=str(r["body"]),
+            error_message=str(r["error_message"]),
+            sent_at=str(r["sent_at"]),
+        )
+
+    def get_all_applications(self) -> list[ApplicationRecord]:
+        """Veritabanındaki tüm başvuru kayıtlarını yeniden eskiye doğru döndürür (CSV dışa aktarım için)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, company_name, company_url, company_domain,
+                       target_email, email_domain, status, language,
+                       subject, body, error_message, sent_at
+                FROM applications
+                ORDER BY id DESC
+                """
+            ).fetchall()
+        return [self._row_to_application_record(r) for r in rows]
+
+    def get_applications_since(
+        self,
+        days: int = 7,
+        reference_time: datetime | None = None,
+    ) -> list[ApplicationRecord]:
+        """Son `days` gün içinde kaydedilen tüm başvuruları yeniden eskiye doğru döndürür."""
+        safe_days = max(1, int(days))
+        cutoff_iso = (_to_utc_datetime(reference_time) - timedelta(days=safe_days)).isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, company_name, company_url, company_domain,
+                       target_email, email_domain, status, language,
+                       subject, body, error_message, sent_at
+                FROM applications
+                WHERE sent_at >= ?
+                ORDER BY id DESC
+                """,
+                (cutoff_iso,),
+            ).fetchall()
+        return [self._row_to_application_record(r) for r in rows]
+
+    def get_manual_ats_since(
+        self,
+        days: int = 7,
+        reference_time: datetime | None = None,
+    ) -> list[ManualATSRecord]:
+        """Son `days` gün içinde keşfedilen manuel ATS kayıtlarını döndürür."""
+        safe_days = max(1, int(days))
+        cutoff_iso = (_to_utc_datetime(reference_time) - timedelta(days=safe_days)).isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, company_name, company_url, company_domain,
+                       ats_url, ats_provider, language, discovered_at
+                FROM manual_ats_queue
+                WHERE discovered_at >= ?
+                ORDER BY id DESC
+                """,
+                (cutoff_iso,),
+            ).fetchall()
         return [
-            ApplicationRecord(
+            ManualATSRecord(
                 id=int(r["id"]),
                 company_name=str(r["company_name"]),
                 company_url=str(r["company_url"]),
                 company_domain=str(r["company_domain"]),
-                target_email=str(r["target_email"]),
-                email_domain=str(r["email_domain"]),
-                status=ApplicationStatus(str(r["status"])),
+                ats_url=str(r["ats_url"]),
+                ats_provider=str(r["ats_provider"]),
                 language=str(r["language"]),
-                subject=str(r["subject"]),
-                body=str(r["body"]),
-                error_message=str(r["error_message"]),
-                sent_at=str(r["sent_at"]),
+                discovered_at=str(r["discovered_at"]),
             )
             for r in rows
         ]
+
+    def get_known_manual_ats_domains(self) -> set[str]:
+        """Manuel ATS kuyruğunda zaten kayıtlı olan şirket domain'lerini küme olarak döndürür."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT DISTINCT company_domain FROM manual_ats_queue").fetchall()
+        return {str(r["company_domain"]).strip().lower() for r in rows if r["company_domain"]}
+
+    def get_bounced_domains(self) -> set[str]:
+        """Kalıcı teslim edilemeyen (bounce / geçersiz MX) e-posta domain'lerini küme olarak döndürür."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT DISTINCT email_domain FROM bounced_emails").fetchall()
+        return {str(r["email_domain"]).strip().lower() for r in rows if r["email_domain"]}
 
     def record_bounce(
         self,

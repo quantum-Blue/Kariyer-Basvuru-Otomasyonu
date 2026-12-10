@@ -36,11 +36,13 @@ htmlcov/
 .tox/
 .nox/
 
-# Veritabanı, Vektör Deposu ve Loglar
+# Veritabanı, Vektör Deposu, Tohum Havuzu, Dışa Aktarımlar ve Loglar
 data/chroma_db/
 data/*.db
 data/*.sqlite
 data/*.sqlite3
+data/seed_companies.json
+exports/
 logs/
 *.log
 

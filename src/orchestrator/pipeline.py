@@ -27,6 +27,7 @@ import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date
+from pathlib import Path
 from typing import Any
 
 from src.config.settings import AppSettings, EnvConfig, load_settings
@@ -47,12 +48,15 @@ from src.mailer.email_verifier import (
     select_first_deliverable_email,
 )
 from src.rag.vector_store import VectorStoreManager
-from src.scraper.domain_filter import DomainFilter
+from src.reporting.digest_mailer import build_daily_digest_email, send_digest_email
+from src.reporting.report_exporter import CsvExportResult, export_all_reports_to_csv
+from src.scraper.domain_filter import DomainFilter, extract_clean_hostname
 from src.scraper.email_extractor import EmailExtractor
 from src.scraper.page_fetcher import PlaywrightPageFetcher
 from src.scraper.query_builder import DEFAULT_DORK_EXCLUDED_DOMAINS, build_dork_queries
 from src.scraper.rate_limiter import RateLimiter
 from src.scraper.search_engine import SearchEngineClient
+from src.scraper.technopark_harvester import DEFAULT_SEED_POOL_PATH, SeedPoolManager
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -185,6 +189,9 @@ class PipelineRunSummary:
     failed_send_count: int = 0
     isolated_errors: int = 0
     quota_reached: bool = False
+    seed_candidates_loaded: int = 0
+    csv_exported_path: str = ""
+    digest_email_sent: bool = False
     company_reports: list[CompanyProcessReport] = field(default_factory=list)
 
 
@@ -209,6 +216,10 @@ class AutonomousPipeline:
         enable_relevance_filter: bool = True,
         prioritize_by_region: bool = False,
         include_remote_global: bool = False,
+        seed_pool: SeedPoolManager | None = None,
+        enable_auto_csv_export: bool = False,
+        enable_auto_digest_email: bool = False,
+        export_dir: str | Path = "exports",
     ) -> None:
         self.db_manager = db_manager
         self.search_client = search_client
@@ -224,6 +235,10 @@ class AutonomousPipeline:
         self.enable_relevance_filter = bool(enable_relevance_filter)
         self.prioritize_by_region = bool(prioritize_by_region)
         self.include_remote_global = bool(include_remote_global)
+        self.seed_pool = seed_pool
+        self.enable_auto_csv_export = bool(enable_auto_csv_export)
+        self.enable_auto_digest_email = bool(enable_auto_digest_email)
+        self.export_dir = Path(export_dir)
 
     @classmethod
     def from_settings(
@@ -333,6 +348,17 @@ class AutonomousPipeline:
         # 8 rehber sitesi kullanılır; geri kalan 80+ domain DomainFilter katmanında elenir.
         dork_exclusions = list(DEFAULT_DORK_EXCLUDED_DOMAINS)
 
+        # Yerel Teknopark Tohum Havuzu (data/seed_companies.json) varsa otomatik bağla
+        resolved_seed_pool: SeedPoolManager | None = None
+        default_seed_mgr = SeedPoolManager(DEFAULT_SEED_POOL_PATH)
+        if default_seed_mgr.exists():
+            resolved_seed_pool = default_seed_mgr
+            logger.info(
+                "Yerel Teknopark Tohum Havuzu bağlandı (%d şirket): %s",
+                default_seed_mgr.count(),
+                DEFAULT_SEED_POOL_PATH,
+            )
+
         return cls(
             db_manager=db_manager,
             search_client=search_client,
@@ -348,6 +374,9 @@ class AutonomousPipeline:
             enable_relevance_filter=True,
             prioritize_by_region=True,
             include_remote_global=True,
+            seed_pool=resolved_seed_pool,
+            enable_auto_csv_export=True,
+            enable_auto_digest_email=True,
         )
 
     async def _process_candidates_loop(
@@ -668,6 +697,30 @@ class AutonomousPipeline:
             except Exception as exc:
                 logger.debug("Başlangıç IMAP bounce senkronizasyonu atlandı: %s", exc)
 
+        # 0.5. Yerel İstanbul/Gebze Teknopark Tohum Havuzundan Taze Şirket Adaylarını Yükle
+        #      (Kullanıcı özel --keywords vermediyse otonom keşfin en önüne yüksek öncelikli
+        #      teknopark Ar-Ge şirketleri yerleştirilir.)
+        seed_candidates: list[Any] = []
+        if self.seed_pool is not None and not keywords:
+            try:
+                seed_quota = max((max_applications or self.email_sender.daily_limit) * 3, 30)
+                raw_seeds = self.seed_pool.get_unapplied_candidates(
+                    db_manager=self.db_manager,
+                    limit=seed_quota,
+                )
+                seed_candidates = self.domain_filter.filter_results(
+                    raw_seeds,
+                    deduplicate_domains=True,
+                )
+                summary.seed_candidates_loaded = len(seed_candidates)
+                if seed_candidates:
+                    logger.info(
+                        "Teknopark tohum havuzundan %d taze İstanbul/Gebze Ar-Ge adayı öne alındı.",
+                        len(seed_candidates),
+                    )
+            except Exception as exc:
+                logger.warning("Teknopark tohum havuzu okunurken hata oluştu, aramayla devam edilecek: %s", exc)
+
         # 1. Dork Arama Sorgularını Üret
         effective_remote = (
             include_remote_global
@@ -682,11 +735,16 @@ class AutonomousPipeline:
                 excluded_domains=self.excluded_dork_domains,
             )
         elif self.prioritize_by_region:
+            # Tohum havuzu zaten 20+ taze İstanbul/Gebze şirketi sağladıysa arama motorunu
+            # daha hafif (hızlı ve ban dostu) tut, yabancı Remote keşfini koru
+            local_q = 3 if len(seed_candidates) >= 20 else 7
             dork_queries = build_rotating_discovery_queries(
                 location=location,
                 intent=intent,
                 include_remote_global=effective_remote,
                 excluded_domains=self.excluded_dork_domains,
+                max_local_queries=local_q,
+                max_remote_queries=3,
             )
         else:
             dork_queries = build_dork_queries(
@@ -701,25 +759,42 @@ class AutonomousPipeline:
         raw_results = self.search_client.search_batch(dork_queries)
         summary.total_search_results = len(raw_results)
 
-        valid_candidates = self.domain_filter.filter_results(
+        search_valid_candidates = self.domain_filter.filter_results(
             raw_results,
             deduplicate_domains=True,
         )
 
         # İstanbul/Marmara ve Remote adaylarını en üste taşı (üretim modunda)
-        if self.prioritize_by_region and valid_candidates:
-            valid_candidates = sorted(
-                valid_candidates,
+        if self.prioritize_by_region and search_valid_candidates:
+            search_valid_candidates = sorted(
+                search_valid_candidates,
                 key=lambda item: score_candidate_snippet_priority(
                     item.title, item.url, item.snippet, item.query
                 ),
                 reverse=True,
             )
 
-        summary.valid_company_candidates = len(valid_candidates)
         summary.filtered_aggregator_count = max(
-            0, summary.total_search_results - summary.valid_company_candidates
+            0, summary.total_search_results - len(search_valid_candidates)
         )
+
+        # Teknopark tohum şirketlerini ve arama motoru adaylarını domain bazında tekilleştirerek birleştir
+        if seed_candidates:
+            seen_hosts: set[str] = {
+                extract_clean_hostname(item.url) for item in seed_candidates if extract_clean_hostname(item.url)
+            }
+            valid_candidates = list(seed_candidates)
+            for item in search_valid_candidates:
+                host = extract_clean_hostname(item.url)
+                if host and host in seen_hosts:
+                    continue
+                if host:
+                    seen_hosts.add(host)
+                valid_candidates.append(item)
+        else:
+            valid_candidates = search_valid_candidates
+
+        summary.valid_company_candidates = len(valid_candidates)
 
         # 3. Tekil Paylaşımlı Playwright Tarayıcı Oturumu (Hız & RAM Optimizasyonu + Zombie Koruması)
         if (
@@ -754,6 +829,39 @@ class AutonomousPipeline:
                 max_applications=max_applications,
                 active_browser_context=browser_context,
             )
+
+        # 4. Canlı Çalışma Sonu Otomatik Raporlama (CSV Dışa Aktarım + Kendinize Özet E-posta)
+        #    Not: DRY-RUN simülasyonlarında ne CSV üzerine yazılır ne de SMTP soketi açılır!
+        csv_result: CsvExportResult | None = None
+        if self.enable_auto_csv_export and not self.email_sender.dry_run:
+            try:
+                csv_result = export_all_reports_to_csv(
+                    db_manager=self.db_manager,
+                    export_dir=self.export_dir,
+                )
+                summary.csv_exported_path = str(csv_result.applications_csv_path)
+            except Exception as exc:
+                logger.warning("Otomatik CSV dışa aktarımı hata izolasyonuyla atlandı: %s", exc)
+
+        if self.enable_auto_digest_email and not self.email_sender.dry_run:
+            try:
+                db_stats = self.db_manager.get_statistics()
+                db_stats["sender_name"] = self.email_sender.smtp_config.sender_name
+                digest_content = build_daily_digest_email(
+                    summary=summary,
+                    db_stats=db_stats,
+                    daily_limit=self.email_sender.daily_limit,
+                    csv_export=csv_result,
+                )
+                digest_res = send_digest_email(
+                    smtp_config=self.email_sender.smtp_config,
+                    content=digest_content,
+                    dry_run=False,
+                    smtp_factory=self.email_sender._smtp_factory,
+                )
+                summary.digest_email_sent = digest_res.sent
+            except Exception as exc:
+                logger.warning("Otomatik günlük özet e-posta gönderimi atlandı: %s", exc)
 
         return summary
 
